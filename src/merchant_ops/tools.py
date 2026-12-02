@@ -11,7 +11,8 @@ from __future__ import annotations
 import os
 import re
 import sqlite3
-from datetime import datetime
+from contextlib import closing
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from merchant_ops.seed_db import DEFAULT_DB
@@ -105,3 +106,154 @@ def normalize_order_id(raw: str) -> str:
     if not m:
         raise ValueError(f"Unrecognised order id: {raw!r}")
     return f"ORD-{m.group(1)}"
+
+
+# ---- connector tools ----
+#
+# Dates in the DB are free text in three formats, so time filtering and sorting
+# happen in Python after normalising. Fine for a merchant this size; see the
+# PR notes for how this would change at 10M rows.
+
+MAX_PAGE = 50
+
+
+def _iso(dt: datetime | None) -> str | None:
+    return dt.isoformat(timespec="seconds") if dt else None
+
+
+def _payment(row: sqlite3.Row) -> dict:
+    return {
+        "payment_id": row["id"],
+        "status": normalize_status(row["status"]),
+        "failure_reason": normalize_reason(row["failure_reason"])
+        if normalize_status(row["status"]) == "FAILED" else None,
+        "attempted_at": normalize_datetime(row["attempted_at"]),
+    }
+
+
+def _payments_by_order(con: sqlite3.Connection, order_ids: list[str] | None = None) -> dict:
+    """Raw order id -> payments in chronological order (ties broken by insert id)."""
+    if order_ids is None:
+        rows = con.execute("SELECT * FROM payments").fetchall()
+    else:
+        marks = ",".join("?" * len(order_ids))
+        rows = con.execute(f"SELECT * FROM payments WHERE order_id IN ({marks})",
+                           order_ids).fetchall()
+    grouped: dict[str, list[dict]] = {}
+    for r in rows:
+        grouped.setdefault(r["order_id"], []).append(_payment(r))
+    for attempts in grouped.values():
+        attempts.sort(key=lambda p: (p["attempted_at"] or datetime.min, p["payment_id"]))
+    return grouped
+
+
+def get_failed_payments(since_days: int = 30, limit: int = 20, offset: int = 0,
+                        now: datetime | None = None, db_path=None) -> dict:
+    """Orders whose LATEST payment attempt failed within the window, newest first."""
+    now = now or datetime.now()
+    cutoff = now - timedelta(days=since_days)
+    limit = max(1, min(int(limit), MAX_PAGE))  # hard cap: never dump the whole table
+    offset = max(0, int(offset))
+
+    with closing(connect(db_path)) as con:
+        orders = {r["id"]: r for r in con.execute("SELECT * FROM orders")}
+        payments = _payments_by_order(con)
+
+    failed = []
+    for raw_id, attempts in payments.items():
+        last = attempts[-1]
+        if last["status"] != "FAILED":
+            continue  # a later retry succeeded: not lost revenue
+        if last["attempted_at"] is None or last["attempted_at"] < cutoff:
+            continue
+        order = orders.get(raw_id)
+        failed.append({
+            "order_id": normalize_order_id(raw_id),
+            "customer_id": order["customer_id"] if order else None,
+            "amount_inr": normalize_amount(order["amount"]) if order else None,
+            "failure_reason": last["failure_reason"],
+            "attempts": len(attempts),
+            "last_attempt_at": last["attempted_at"],
+        })
+
+    failed.sort(key=lambda it: it["last_attempt_at"], reverse=True)
+    page = failed[offset:offset + limit]
+    for it in page:
+        it["last_attempt_at"] = _iso(it["last_attempt_at"])
+    return {"total": len(failed), "limit": limit, "offset": offset, "items": page}
+
+
+def get_order(order_id: str, db_path=None) -> dict | None:
+    """One order plus its full payment history. Accepts 'ORD-1001' or 'ord_1001'."""
+    canonical = normalize_order_id(order_id)
+    digits = canonical.split("-", 1)[1]
+    raw_ids = [f"ORD-{digits}", f"ord_{digits}"]  # the DB still stores both formats
+
+    with closing(connect(db_path)) as con:
+        marks = ",".join("?" * len(raw_ids))
+        row = con.execute(f"SELECT * FROM orders WHERE id IN ({marks})", raw_ids).fetchone()
+        if row is None:
+            return None
+        attempts = _payments_by_order(con, raw_ids).get(row["id"], [])
+
+    return {
+        "order_id": canonical,
+        "customer_id": row["customer_id"],
+        "amount_inr": normalize_amount(row["amount"]),
+        "created_at": _iso(normalize_datetime(row["created_at"])),
+        "payments": [{**p, "attempted_at": _iso(p["attempted_at"])} for p in attempts],
+    }
+
+
+def _phone_key(raw: str | None) -> str | None:
+    """'+91 98765 43210', '09876543210', '9876543210' -> '9876543210'."""
+    digits = re.sub(r"\D", "", raw or "")
+    return digits[-10:] or None
+
+
+def get_customer(customer_id: int, db_path=None) -> dict | None:
+    """Customer profile with duplicate records (same name ignoring case + same phone) merged."""
+    with closing(connect(db_path)) as con:
+        me = con.execute("SELECT * FROM customers WHERE id = ?", (customer_id,)).fetchone()
+        if me is None:
+            return None
+        same_name = con.execute("SELECT * FROM customers WHERE lower(trim(name)) = lower(trim(?))",
+                                (me["name"],)).fetchall()
+
+    group = sorted((r for r in same_name if _phone_key(r["phone"]) == _phone_key(me["phone"])),
+                   key=lambda r: r["id"])
+    primary = group[0]  # lowest id = oldest record is the canonical one
+    return {
+        "customer_id": primary["id"],
+        "name": primary["name"],
+        "emails": sorted({r["email"].strip().lower() for r in group if r["email"]}),
+        "phone": primary["phone"],
+        "duplicate_record_ids": [r["id"] for r in group if r["id"] != primary["id"]],
+    }
+
+
+def summarize_failures(since_days: int = 30, now: datetime | None = None, db_path=None) -> dict:
+    """Failed-order count and INR value per reason, across ALL pages."""
+    now = now or datetime.now()
+    by_reason: dict[str, dict] = {}
+    offset, total = 0, None
+    while total is None or offset < total:
+        page = get_failed_payments(since_days=since_days, limit=MAX_PAGE, offset=offset,
+                                   now=now, db_path=db_path)
+        total = page["total"]
+        for it in page["items"]:
+            bucket = by_reason.setdefault(it["failure_reason"], {"count": 0, "amount_inr": 0.0})
+            bucket["count"] += 1
+            bucket["amount_inr"] += it["amount_inr"] or 0.0
+        if not page["items"]:
+            break
+        offset += len(page["items"])
+
+    for bucket in by_reason.values():
+        bucket["amount_inr"] = round(bucket["amount_inr"], 2)
+    return {
+        "since_days": since_days,
+        "failed_orders": sum(b["count"] for b in by_reason.values()),
+        "total_inr": round(sum(b["amount_inr"] for b in by_reason.values()), 2),
+        "by_reason": dict(sorted(by_reason.items(), key=lambda kv: -kv[1]["amount_inr"])),
+    }
