@@ -58,7 +58,10 @@ SUCCESS = ["success", "SUCCESS", "captured"]
 def _messy_amount(rng: random.Random, value: float) -> str:
     style = rng.randint(0, 2)
     if style == 0:
-        return f"₹{value:,.2f}"
+        # Split the "symbol" style between ₹ and "Rs." without another rng call,
+        # so the rest of the seeded data (and every total) stays identical.
+        prefix = "Rs. " if int(value) % 2 else "₹"
+        return f"{prefix}{value:,.2f}"
     if style == 1:
         return str(int(value)) if value == int(value) else str(value)
     return f"{value} INR"

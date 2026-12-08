@@ -1,3 +1,4 @@
+from contextlib import closing
 from datetime import datetime
 
 import pytest
@@ -24,10 +25,32 @@ def test_normalize_status(raw, expected):
 
 
 @pytest.mark.parametrize("raw,expected", [
-    ("₹1,299.00", 1299.0), ("1299", 1299.0), ("1299.5 INR", 1299.5), ("abc", None), (None, None),
+    # formats the seed DB already writes
+    ("₹1,299.00", 1299.0), ("1299", 1299.0), ("1299.5 INR", 1299.5),
+    # issue #11: the "." in "Rs." must not become a decimal point
+    ("Rs. 1,299", 1299.0), ("Rs.1299", 1299.0), ("Rs 1299", 1299.0), ("rs. 1,299.50", 1299.5),
+    ("RS.1299", 1299.0), ("1299 Rs.", 1299.0), ("1299 rs", 1299.0),
+    ("₹ 1299", 1299.0), ("1299₹", 1299.0), ("INR 1,299", 1299.0), ("inr1299.5", 1299.5),
+    ("  1299  ", 1299.0), ("1299.", None), (".5", None), ("0.50", 0.5),
+    # Indian and Western thousands grouping
+    ("1,00,000", 100000.0), ("₹12,34,567.89", 1234567.89), ("100,000", 100000.0),
+    ("1,000,000.00", 1000000.0),
+    # not sure -> None (fail loudly, never guess)
+    ("abc", None), (None, None), ("", None), ("   ", None), ("Rs.", None), ("INR", None),
+    ("1.2.3", None), ("12 34", None), ("-1299", None), ("Rs. -1299", None),
+    ("1299 and 500", None), ("Rs. 1299 INR", None), ("₹Rs. 1299", None),
+    ("1,2,99", None), ("12,99", None), ("1299,00", None), (",1299", None), ("1,299,", None),
+    ("1299.123", None), ("1299.5.0", None), ("$1299", None), ("1e3", None),
 ])
 def test_normalize_amount(raw, expected):
     assert tools.normalize_amount(raw) == expected
+
+
+def test_every_seeded_amount_parses(db):
+    with closing(tools.connect(db)) as con:
+        raw = [r["amount"] for r in con.execute("SELECT amount FROM orders")]
+    assert any(a.startswith("Rs. ") for a in raw)  # the issue #11 format is exercised
+    assert all(tools.normalize_amount(a) is not None for a in raw), raw
 
 
 @pytest.mark.parametrize("raw,expected", [
@@ -96,5 +119,5 @@ def test_summary_matches_failed_total(db):
 def test_connection_is_read_only(db):
     import sqlite3
     with pytest.raises(sqlite3.OperationalError):
-        with tools.connect(db) as con:
+        with closing(tools.connect(db)) as con:
             con.execute("DELETE FROM orders")
