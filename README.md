@@ -63,7 +63,7 @@ flowchart LR
 ```bash
 pip install -e ".[dev]"
 python -m merchant_ops.seed_db      # creates data/merchant.db
-pytest -v                           # 33 tests
+pytest -v                           # 45 tests
 python -m merchant_ops.mcp_server   # MCP server over stdio
 ```
 
