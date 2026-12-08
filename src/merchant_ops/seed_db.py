@@ -4,17 +4,28 @@ This simulates what an FDE finds inside a real merchant: duplicate customers,
 amounts stored as free text, inconsistent status values, mixed date formats
 and missing fields. The MCP tools must cope with all of it.
 
-Run:  python -m merchant_ops.seed_db  (writes data/merchant.db)
+Run:  python -m merchant_ops.seed_db  (writes $MERCHANT_DB, else data/merchant.db)
 """
 
 from __future__ import annotations
 
+import os
 import random
 import sqlite3
 from datetime import datetime, timedelta
 from pathlib import Path
 
 DEFAULT_DB = Path(__file__).resolve().parents[2] / "data" / "merchant.db"
+
+
+def resolve_db_path(db_path: str | Path | None = None) -> Path:
+    """The single answer to "where is the merchant DB?".
+
+    Order: explicit argument, then the MERCHANT_DB env var, then DEFAULT_DB.
+    Both the seeder and the read-only tools call this, so they can never
+    disagree. It runs at call time (not import time), so env changes apply.
+    """
+    return Path(db_path or os.environ.get("MERCHANT_DB") or DEFAULT_DB)
 
 SCHEMA = """
 DROP TABLE IF EXISTS customers;
@@ -76,8 +87,9 @@ def _messy_date(rng: random.Random, dt: datetime) -> str:
     return str(int(dt.timestamp()))
 
 
-def seed(db_path: Path = DEFAULT_DB, n_customers: int = 40, seed_value: int = 42,
+def seed(db_path: str | Path | None = None, n_customers: int = 40, seed_value: int = 42,
          now: datetime | None = None) -> Path:
+    db_path = resolve_db_path(db_path)
     rng = random.Random(seed_value)
     now = now or datetime.now().replace(microsecond=0)
     db_path.parent.mkdir(parents=True, exist_ok=True)

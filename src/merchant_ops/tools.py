@@ -8,14 +8,13 @@ stable.
 
 from __future__ import annotations
 
-import os
 import re
 import sqlite3
 from contextlib import closing
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from merchant_ops.seed_db import DEFAULT_DB
+from merchant_ops.seed_db import resolve_db_path
 
 
 # ---- connection ----
@@ -27,7 +26,7 @@ def connect(db_path: str | Path | None = None) -> sqlite3.Connection:
     or a prompt-injected agent cannot change the customer's data. Least
     privilege is enforced by the connection, not by trusting the caller.
     """
-    path = Path(db_path or os.environ.get("MERCHANT_DB") or DEFAULT_DB)
+    path = resolve_db_path(db_path)
     con = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
     con.row_factory = sqlite3.Row
     return con
