@@ -67,15 +67,35 @@ def normalize_reason(raw: str | None) -> str:
     return _REASONS.get(key, "OTHER")
 
 
+# Allow-list, not deny-list: describe the exact shape of a valid amount and
+# reject everything else. Stripping "bad" characters instead lets stray ones
+# (like the "." in "Rs.") silently change the number.
+_CURRENCY = r"(?:₹|rs\.?|inr)"
+_NUMBER = (
+    r"(?:\d{1,2}(?:,\d{2})+,\d{3}"  # Indian grouping: 1,00,000 / 12,34,567
+    r"|\d{1,3}(?:,\d{3})+"           # Western grouping: 1,299 / 100,000
+    r"|\d+)"                         # no grouping: 1299
+    r"(?:\.\d{1,2})?"                # optional paise: .5 / .50
+)
+_AMOUNT = re.compile(
+    rf"\s*(?P<pre>{_CURRENCY})?\s*(?P<num>{_NUMBER})\s*(?P<post>{_CURRENCY})?\s*",
+    flags=re.IGNORECASE | re.ASCII,
+)
+
+
 def normalize_amount(raw: str | None) -> float | None:
-    """'₹1,299.00', '1299', '1299.5 INR' -> float. Unparseable -> None."""
+    """'₹1,299.00', 'Rs. 1,299', '1,00,000', '1299.5 INR' -> float.
+
+    Anything not clearly a single non-negative INR amount ('1.2.3', '12 34',
+    '-5', two numbers, two currency markers) -> None. A wrong number is worse
+    than no number: callers already treat None as "unknown amount".
+    """
     if raw is None:
         return None
-    digits = re.sub(r"[^\d.]", "", str(raw))
-    try:
-        return float(digits)
-    except ValueError:  # '' or '1.2.3'
+    m = _AMOUNT.fullmatch(str(raw))
+    if not m or (m["pre"] and m["post"]):
         return None
+    return float(m["num"].replace(",", ""))
 
 
 _DATE_FORMATS = ("%d/%m/%Y %H:%M",)
