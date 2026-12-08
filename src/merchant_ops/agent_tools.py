@@ -199,7 +199,8 @@ def run_tool(name: str, arguments: str | None, *, db_path=None,
             if name == "get_order":
                 return _error(f"Order {tools.normalize_order_id(args['order_id'])} not found. "
                               "Check the ID, e.g. with get_failed_payments.")
-            return _error(f"Customer {args.get('customer_id')} not found.")
+            return _error(f"Customer {args['customer_id']} not found. Use a customer_id "
+                          "returned by get_failed_payments or get_order.")
 
         return json.dumps(result, default=str)
 

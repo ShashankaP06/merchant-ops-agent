@@ -143,7 +143,7 @@ def test_malformed_order_id(db):
 
 
 def test_unknown_customer(db):
-    assert_error(call("get_customer", {"customer_id": 99999}, db), "Customer 99999 not found")
+    assert_error(call("get_customer", {"customer_id": 99999}, db), "Customer 99999 not found", "get_failed_payments")
 
 
 @pytest.mark.parametrize("name,args", [
