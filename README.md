@@ -51,6 +51,10 @@ flowchart LR
 | `get_customer` | Customer profile with duplicate records merged |
 | `summarize_failures` | Failed-order count and INR value by reason |
 
+`summarize_failures` called from the [MCP Inspector](https://github.com/modelcontextprotocol/inspector): 19 failed orders worth ₹18,463, with bank timeouts the top reason by value.
+
+![MCP Inspector calling summarize_failures](docs/mcp-inspector-summarize-failures.png)
+
 ## Design decisions
 
 - **Least privilege:** the DB is opened with `mode=ro`, so writes are impossible by construction, and a test proves it.
