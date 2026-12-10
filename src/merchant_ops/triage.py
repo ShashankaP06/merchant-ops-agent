@@ -15,7 +15,9 @@ The model's output is treated as untrusted input: an order ID no tool returned
 is dropped, a recovery that disagrees with the playbook is overridden, and
 every such problem is listed in `issues` so we can measure it later (evals).
 
-Still read-only: this only *suggests* recoveries. Sending anything is Week 3.
+Still read-only: this only *suggests* recoveries. `actions.propose_from_triage`
+turns them into pending proposals that a person must approve before anything
+is sent.
 """
 
 from __future__ import annotations
@@ -113,6 +115,7 @@ def _item(order: dict, rationale: str) -> dict:
         "customer_id": order.get("customer_id"),
         "amount_inr": order.get("amount_inr"),
         "failure_reason": reason,
+        "last_attempt_at": order.get("last_attempt_at"),
         "recovery": recovery,
         "rationale": rationale or RECOVERY_ACTIONS[recovery],
     }

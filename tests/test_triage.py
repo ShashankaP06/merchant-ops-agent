@@ -74,8 +74,9 @@ def test_valid_output_parses_with_facts_from_tools(db):
     assert [i["order_id"] for i in out["items"]] == list(TOP3)
     first = out["items"][0]
     assert first == {"order_id": "ORD-1120", "customer_id": 22, "amount_inr": 499.0,
-                     "failure_reason": "INSUFFICIENT_FUNDS", "recovery": "send_reminder_later",
-                     "rationale": "Low balance."}
+                     "failure_reason": "INSUFFICIENT_FUNDS",
+                     "last_attempt_at": "2026-11-29T01:15:00",
+                     "recovery": "send_reminder_later", "rationale": "Low balance."}
     assert out["run"] == {"steps": 2, "stop_reason": "answered", "provider": "fake",
                           "tool_calls": 1}
     # The agent got the triage prompt and the exact window we asked for.

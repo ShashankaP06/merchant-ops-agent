@@ -99,6 +99,20 @@ How the output is kept honest:
 
 An order ID no tool returned is dropped, a wrong or unknown recovery is replaced by the playbook's, skipped orders are added back, and each problem is listed in `issues` (the raw material for Week 4 evals). If the model's JSON is unusable, the result falls back to the tool data plus the playbook (`status: "fallback"`).
 
+## Approval-gated sending (in progress)
+
+Week 3 makes the agent able to act, with a person approving every message first. Step one is **proposals**: each triage suggestion is stored as a `pending` proposal in our own store (`data/actions.db`, or `$ACTIONS_DB`) with the exact message that would be sent. Nothing is sent yet.
+
+```bash
+python -m merchant_ops.actions propose --since-days 30 --limit 10   # needs a key in .env
+```
+
+- **The merchant DB stays read-only.** Proposals live in a separate file we own, and the store refuses to open the merchant DB.
+- **Code writes the customer message.** One fixed template per recovery action (`actions.MESSAGE_TEMPLATES`), filled with facts from the tools. The model's rationale is shown to the approver, never to the customer. `flag_for_human` goes to the team, not the customer.
+- **One proposal per failure.** `UNIQUE(order_id, recovery, failed_at)` with `ON CONFLICT DO NOTHING`, so re-running triage is a no-op (even from two processes at once), while a new failed attempt gets a new proposal.
+
+Next: approve/reject with an audit trail, then sending exactly once.
+
 ## Design decisions
 
 - **Least privilege:** the DB is opened with `mode=ro`, so writes are impossible by construction, and a test proves it.
@@ -112,7 +126,7 @@ An order ID no tool returned is dropped, a wrong or unknown recovery is replaced
 ```bash
 pip install -e ".[dev]"
 python -m merchant_ops.seed_db      # creates data/merchant.db
-pytest -v                           # 165 tests
+pytest -v                           # 257 tests
 python -m merchant_ops.mcp_server   # MCP server over stdio
 ```
 
