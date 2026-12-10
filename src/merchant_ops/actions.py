@@ -25,18 +25,22 @@ Design rules:
   is still failed on the same attempt it was proposed for, and the proposal is
   younger than `MAX_PROPOSAL_AGE`. Otherwise it becomes `expired`, with the
   reason in the audit log.
-- **Idempotency is enforced by the database.** A `UNIQUE(order_id, recovery,
-  failed_at)` constraint plus `INSERT ... ON CONFLICT DO NOTHING` means one
-  proposal per failure, however many times triage runs and even if two runs
-  race. `failed_at` is the order's latest failed attempt: re-running triage on
-  the same failure is a no-op, while a *new* failed attempt on the same order
-  gets a new proposal.
+- **Idempotency is enforced by the database.** A partial unique index on
+  `(order_id, recovery, failed_at)` plus `INSERT ... ON CONFLICT DO NOTHING`
+  means one live proposal per failure, however many times triage runs and
+  even if two runs race. `failed_at` is the order's latest failed attempt:
+  re-running triage on the same failure is a no-op, while a *new* failed
+  attempt on the same order gets a new proposal. The index ignores `expired`
+  and `failed` proposals (`RETRYABLE_STATUSES`), so a stale or undeliverable
+  proposal is proposed again by the next triage run if the order still needs
+  it. A `rejected` one is not: a person said no to that failure.
 
 Run:  python -m merchant_ops.actions propose --since-days 30 --limit 10
       python -m merchant_ops.actions list
       python -m merchant_ops.actions approve 3 --by asha
       python -m merchant_ops.actions reject 4 --by asha --reason "customer already called"
       python -m merchant_ops.actions log
+      python -m merchant_ops.actions send [--dry-run]     (see sending.py)
 """
 
 from __future__ import annotations
@@ -113,8 +117,7 @@ CREATE TABLE IF NOT EXISTS proposals (
     rationale      TEXT,               -- for the approver only, never sent
     triage_status  TEXT    NOT NULL,   -- ok | fallback: was the rationale model-written?
     status         TEXT    NOT NULL DEFAULT 'pending',
-    created_at     TEXT    NOT NULL,
-    UNIQUE (order_id, recovery, failed_at)
+    created_at     TEXT    NOT NULL
 );
 
 -- One row per status change, including creation (from_status NULL).
@@ -136,16 +139,29 @@ BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;
 """
 
 # Every status a proposal can have, and the only moves between them.
-# sent / failed / approved->expired are used by the sender (ticket #16).
-STATUSES = ("pending", "approved", "rejected", "expired", "sent", "failed")
+# `sending` is in flight: marked before the sender is called, so a crash
+# leaves a visible stuck proposal instead of a silent double send (sending.py).
+STATUSES = ("pending", "approved", "rejected", "expired", "sending", "sent", "failed")
 TRANSITIONS: frozenset[tuple[str, str]] = frozenset({
     ("pending", "approved"),
     ("pending", "rejected"),
     ("pending", "expired"),
-    ("approved", "sent"),
-    ("approved", "failed"),
+    ("approved", "sending"),
+    ("approved", "failed"),    # could not even try, e.g. no contact details
     ("approved", "expired"),   # e.g. the customer paid before we sent
+    ("sending", "sent"),
+    ("sending", "failed"),
 })
+
+# Final states that don't block a new proposal for the same failure.
+RETRYABLE_STATUSES = ("expired", "failed")
+
+# One live proposal per failure. Created after any migration (see connect_store).
+_ONE_LIVE_PROPOSAL = f"""
+CREATE UNIQUE INDEX IF NOT EXISTS proposals_one_live
+    ON proposals (order_id, recovery, failed_at)
+    WHERE status NOT IN ({", ".join(repr(s) for s in RETRYABLE_STATUSES)});
+"""
 
 # A proposal older than this is not approved: the facts it was based on are
 # too old to trust, and the next triage run will propose again if still needed.
@@ -185,7 +201,30 @@ def connect_store(store: str | Path | None = None) -> sqlite3.Connection:
     con = sqlite3.connect(path)
     con.row_factory = sqlite3.Row
     con.executescript(SCHEMA)
+    _migrate(con)
+    con.executescript(_ONE_LIVE_PROPOSAL)
     return con
+
+
+def _migrate(con: sqlite3.Connection) -> None:
+    """Upgrade a store created before the partial unique index (ticket #14's table).
+
+    That table had a table-level UNIQUE, which also blocked re-proposing an
+    expired or failed proposal. SQLite can't drop a table constraint, so the
+    table is rebuilt once, inside a transaction. IDs are kept, so audit rows
+    still point at the right proposals.
+    """
+    old = con.execute("SELECT 1 FROM sqlite_master WHERE type = 'index' "
+                      "AND name = 'sqlite_autoindex_proposals_1'").fetchone()
+    if not old:
+        return
+    cols = ", ".join(r[1] for r in con.execute("PRAGMA table_info(proposals)"))
+    new_table = SCHEMA.split("CREATE TABLE IF NOT EXISTS proposals", 1)[1].split(";", 1)[0]
+    with con:
+        con.execute(f"CREATE TABLE proposals_v2 {new_table}")
+        con.execute(f"INSERT INTO proposals_v2 ({cols}) SELECT {cols} FROM proposals")
+        con.execute("DROP TABLE proposals")
+        con.execute("ALTER TABLE proposals_v2 RENAME TO proposals")
 
 
 def _rupees(amount: float | None) -> str:
@@ -247,13 +286,19 @@ def propose_from_triage(triage_result: dict, *, store: str | Path | None = None,
                        failed_at, recovery, audience, message, rationale, triage_status,
                        created_at)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                   ON CONFLICT (order_id, recovery, failed_at) DO NOTHING""",
+                   ON CONFLICT DO NOTHING""",
                 (item["order_id"], item.get("customer_id"), item.get("amount_inr"),
                  item["failure_reason"], item["last_attempt_at"], item["recovery"],
                  audience, message, item.get("rationale"), status, created_at))
-            row = con.execute(
-                "SELECT * FROM proposals WHERE order_id = ? AND recovery = ? AND failed_at = ?",
-                (item["order_id"], item["recovery"], item["last_attempt_at"])).fetchone()
+            if cur.rowcount == 1:
+                row = _get(con, cur.lastrowid)
+            else:  # the live proposal that blocked the insert
+                row = con.execute(
+                    f"""SELECT * FROM proposals WHERE order_id = ? AND recovery = ?
+                        AND failed_at = ? AND status NOT IN
+                        ({", ".join("?" * len(RETRYABLE_STATUSES))})""",
+                    (item["order_id"], item["recovery"], item["last_attempt_at"],
+                     *RETRYABLE_STATUSES)).fetchone()
             if cur.rowcount == 1:
                 _audit(con, row["id"], None, "pending", TRIAGE_ACTOR, created_at,
                        f"proposed from triage ({status})")
@@ -407,6 +452,11 @@ def main(argv: list[str] | None = None) -> int:
     rej.add_argument("id", type=int)
     rej.add_argument("--by", required=True, help="Your name, for the audit log.")
     rej.add_argument("--reason", required=True)
+    snd = sub.add_parser("send", help="Send approved proposals to the outbox, once each.")
+    snd.add_argument("--dry-run", action="store_true",
+                     help="Show what would be sent, expired or failed; change nothing.")
+    snd.add_argument("--retry-stuck", action="store_true",
+                     help="Resend proposals stuck in 'sending' (same idempotency key).")
     log = sub.add_parser("log", help="Show the audit log.")
     log.add_argument("--id", type=int, help="Only this proposal.")
     args = parser.parse_args(argv)
@@ -441,14 +491,27 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _review_command(args) -> int:
-    """list / approve / reject / log. Prints JSON to stdout, a plain line to stderr."""
+    """list / approve / reject / send / log. JSON to stdout, a plain line to stderr."""
     import json
     import sys
 
     def show(obj) -> None:
         print(json.dumps(obj, indent=2, ensure_ascii=False))
 
+    import logging
+    logging.basicConfig(level=logging.WARNING, stream=sys.stderr,
+                        format="%(levelname)s %(name)s: %(message)s")
     try:
+        if args.command == "send":
+            from merchant_ops.sending import OutboxSender, send_approved
+            sender = OutboxSender()
+            result = send_approved(sender=sender, dry_run=args.dry_run,
+                                   retry_stuck=args.retry_stuck)
+            show(result)
+            counts = ", ".join(f"{len(v)} {k.replace('_', ' ')}" for k, v in result.items())
+            where = "nothing was sent" if args.dry_run else f"outbox: {sender.path}"
+            print(f"{counts} ({where}).", file=sys.stderr)
+            return 1 if result.get("failed") or result.get("stuck") else 0
         if args.command == "list":
             show(list_proposals(status=args.status))
         elif args.command == "log":
@@ -468,6 +531,11 @@ def _review_command(args) -> int:
     except ProposalError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
+    except sqlite3.Error:
+        logging.getLogger(__name__).exception("store or merchant DB error")
+        print("Error: the data is unavailable right now. Nothing was changed by the "
+              "failing step; try again in a few minutes.", file=sys.stderr)
+        return 2
     return 0
 
 

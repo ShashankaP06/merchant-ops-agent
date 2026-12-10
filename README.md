@@ -101,30 +101,37 @@ An order ID no tool returned is dropped, a wrong or unknown recovery is replaced
 
 ## Approval-gated sending (in progress)
 
-Week 3 makes the agent able to act, with a person approving every message first. Each triage suggestion is stored as a `pending` proposal in our own store (`data/actions.db`, or `$ACTIONS_DB`) with the exact message that would be sent, and only a person can move it on. Nothing is sent yet.
+Week 3 makes the agent able to act, with a person approving every message first. Each triage suggestion is stored as a `pending` proposal in our own store (`data/actions.db`, or `$ACTIONS_DB`) with the exact message that would be sent. Only a person can approve it, and only approved proposals are sent, once each.
 
 ```bash
 python -m merchant_ops.actions propose --since-days 30 --limit 10   # needs a key in .env
 python -m merchant_ops.actions list                                  # pending, with full message text
 python -m merchant_ops.actions approve 3 --by asha
 python -m merchant_ops.actions reject 4 --by asha --reason "customer already called"
+python -m merchant_ops.actions send --dry-run                        # what would go out
+python -m merchant_ops.actions send                                  # approved -> data/outbox.jsonl
 python -m merchant_ops.actions log                                   # who changed what, when
 ```
 
 ```
-pending ──approve──▶ approved ──▶ sent / failed / expired   (sending: next ticket)
+pending ──approve──▶ approved ──▶ sending ──▶ sent / failed
+   │                    ├──────────────────▶ failed    (no email or phone on file)
+   │                    └──────────────────▶ expired   (paid or stale by send time)
    ├─────reject────▶ rejected     (reason required)
    └─────────────▶ expired       (order paid or failed again, or proposal > 3 days old)
 ```
 
 - **The merchant DB stays read-only.** Proposals live in a separate file we own, and the store refuses to open the merchant DB.
 - **Code writes the customer message.** One fixed template per recovery action (`actions.MESSAGE_TEMPLATES`), filled with facts from the tools. The model's rationale is shown to the approver, never to the customer. `flag_for_human` goes to the team, not the customer.
-- **One proposal per failure.** `UNIQUE(order_id, recovery, failed_at)` with `ON CONFLICT DO NOTHING`, so re-running triage is a no-op (even from two processes at once), while a new failed attempt gets a new proposal.
+- **One live proposal per failure.** A unique index on `(order_id, recovery, failed_at)` with `ON CONFLICT DO NOTHING`, so re-running triage is a no-op (even from two processes at once), while a new failed attempt gets a new proposal. Expired and failed proposals don't count, so the next triage run proposes them again; rejected ones stay rejected.
 - **Status moves only along `actions.TRANSITIONS`**, through one compare-and-set function, so two approvers can't both win and a rejected proposal can never be approved.
 - **Approval re-checks the facts.** If the customer has paid, the order failed again, or the proposal is stale, it becomes `expired` with the reason, instead of approved.
 - **Append-only audit log.** Every status change, including creation, is a row (who, when, from, to, note); database triggers refuse to update or delete them. There is no "approve all": a person approves each message.
 
-Next: sending approved messages exactly once.
+- **Sending, effectively once.** `sending.py` marks a proposal `sending` *before* calling the sender and passes a stable idempotency key. A crash leaves it visibly stuck instead of sendable twice; `send --retry-stuck` resends with the same key, so a provider that honours keys drops the duplicate. Two `send` runs at once can't both claim a proposal.
+- **Contact details at the last moment.** The sender looks up the email or phone with `tools.get_customer` at send time; results, logs and the audit trail only show a masked form. The demo sender writes to `data/outbox.jsonl`; a real email/SMS provider fits the same `Sender` protocol.
+
+Next: let MCP clients propose (never approve or send).
 
 ## Design decisions
 
@@ -139,7 +146,7 @@ Next: sending approved messages exactly once.
 ```bash
 pip install -e ".[dev]"
 python -m merchant_ops.seed_db      # creates data/merchant.db
-pytest -v                           # 309 tests
+pytest -v                           # 345 tests
 python -m merchant_ops.mcp_server   # MCP server over stdio
 ```
 
