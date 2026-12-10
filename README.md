@@ -13,19 +13,21 @@
 | Week | Milestone | Status |
 |---|---|---|
 | 1 | Messy "customer" DB · read-only MCP server · LLM provider fallback · CI | ✅ |
-| 2 | Tool-calling agent (failed-payment triage) | ⏳ |
+| 2 | Tool-calling agent (failed-payment triage) | ✅ |
 | 3 | Human-in-the-loop approval for write actions | ⏳ |
 | 4 | Golden-set evals gated in CI · tracing | ⏳ |
 | 5 | TypeScript ops console · demo video · case study | ⏳ |
 
-## Architecture (so far)
+## Architecture
 
 ```mermaid
 flowchart LR
     DB[(Messy merchant DB<br/>SQLite, read-only)] --> T[tools.py<br/>normalisation layer]
     T --> MCP[MCP server<br/>4 read-only tools]
     MCP --> C[Any MCP client<br/>Claude · Cursor · our agent]
-    A[Agent] --> P[providers.py]
+    A[Agent loop + triage<br/>agent.py · triage.py] --> AT[agent_tools.py<br/>schemas + safe dispatcher]
+    AT --> T
+    A --> P[providers.py]
     P -->|1| G[Groq]
     P -->|2 fallback| GM[Gemini]
     P -->|3 fallback| O[Local Ollama]
@@ -55,6 +57,46 @@ flowchart LR
 
 ![MCP Inspector calling summarize_failures](docs/mcp-inspector-summarize-failures.png)
 
+## Agent: failed-payment triage
+
+`agent.py` is a hand-written tool-calling loop (no framework): the model answers or asks for tools, we run them through an allow-listed, schema-validated dispatcher, append the results and ask again, with a step limit and a wrap-up call so a run always ends. `triage.py` points it at the job: one suggested recovery step per failed payment. It is still **read-only**; sending anything comes with human approval in Week 3.
+
+```bash
+python -m merchant_ops.agent triage --since-days 30 --limit 3   # needs a key in .env
+```
+
+Example output (the summary and rationale wording depends on the model):
+
+```json
+{
+  "status": "ok",
+  "summary": "3 recent failed orders put ₹2,097.00 at risk: a low balance, a bank timeout and a wrong UPI PIN.",
+  "items": [
+    {"order_id": "ORD-1120", "customer_id": 22, "amount_inr": 499.0,
+     "failure_reason": "INSUFFICIENT_FUNDS", "recovery": "send_reminder_later",
+     "rationale": "Failed 3 times for low balance; remind in a few days."},
+    {"order_id": "ORD-1010", "customer_id": 37, "amount_inr": 299.0,
+     "failure_reason": "BANK_TIMEOUT", "recovery": "retry_payment",
+     "rationale": "Bank-side timeout, safe to retry."},
+    {"order_id": "ORD-1074", "customer_id": 36, "amount_inr": 1299.0,
+     "failure_reason": "UPI_PIN_INCORRECT", "recovery": "send_new_payment_link",
+     "rationale": "Customer entered a wrong PIN; send a fresh link."}
+  ],
+  "issues": [],
+  "run": {"steps": 2, "stop_reason": "answered", "provider": "groq", "tool_calls": 1}
+}
+```
+
+How the output is kept honest:
+
+| Decided by | What |
+|---|---|
+| Tools | Order IDs, amounts, failure reasons (taken from the run's trace, never the model's copy) |
+| Code | The recovery action: `PLAYBOOK` maps each reason to one of 5 fixed actions |
+| Model | The summary and a one-line rationale |
+
+An order ID no tool returned is dropped, a wrong or unknown recovery is replaced by the playbook's, skipped orders are added back, and each problem is listed in `issues` (the raw material for Week 4 evals). If the model's JSON is unusable, the result falls back to the tool data plus the playbook (`status: "fallback"`).
+
 ## Design decisions
 
 - **Least privilege:** the DB is opened with `mode=ro`, so writes are impossible by construction, and a test proves it.
@@ -67,7 +109,7 @@ flowchart LR
 ```bash
 pip install -e ".[dev]"
 python -m merchant_ops.seed_db      # creates data/merchant.db
-pytest -v                           # 45 tests
+pytest -v                           # 165 tests
 python -m merchant_ops.mcp_server   # MCP server over stdio
 ```
 

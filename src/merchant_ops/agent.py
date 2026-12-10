@@ -122,3 +122,38 @@ def run_agent(question: str, client: ChatClient, system_prompt: str = SYSTEM_PRO
     text = "" if msg.get("tool_calls") else (msg.get("content") or "").strip()
     return {"answer": text or STEP_LIMIT_ANSWER, "steps": max_steps + 1,
             "tool_calls": trace, "provider": provider, "stop_reason": "step_limit"}
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI: `python -m merchant_ops.agent triage --since-days 30` (real providers from .env)."""
+    import argparse
+    import json
+    import sys
+
+    from merchant_ops.providers import AllProvidersFailed, LLMClient
+    from merchant_ops.triage import triage_failed_payments  # triage imports this module
+
+    parser = argparse.ArgumentParser(prog="python -m merchant_ops.agent")
+    sub = parser.add_subparsers(dest="command", required=True)
+    tri = sub.add_parser("triage", help="Suggest a recovery step for each failed payment.")
+    tri.add_argument("--since-days", type=int, default=30, help="Look-back window (1-365).")
+    tri.add_argument("--limit", type=int, default=10, help="Max orders to triage (1-50).")
+    args = parser.parse_args(argv)
+
+    if not 1 <= args.since_days <= 365:
+        parser.error("--since-days must be between 1 and 365")
+    if not 1 <= args.limit <= 50:
+        parser.error("--limit must be between 1 and 50")
+
+    try:
+        result = triage_failed_payments(LLMClient(), since_days=args.since_days,
+                                        limit=args.limit)
+    except AllProvidersFailed as exc:  # developer-facing CLI, so the raw reasons help
+        print(f"All LLM providers failed: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+    return 0 if result["status"] != "error" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
