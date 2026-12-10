@@ -101,17 +101,30 @@ An order ID no tool returned is dropped, a wrong or unknown recovery is replaced
 
 ## Approval-gated sending (in progress)
 
-Week 3 makes the agent able to act, with a person approving every message first. Step one is **proposals**: each triage suggestion is stored as a `pending` proposal in our own store (`data/actions.db`, or `$ACTIONS_DB`) with the exact message that would be sent. Nothing is sent yet.
+Week 3 makes the agent able to act, with a person approving every message first. Each triage suggestion is stored as a `pending` proposal in our own store (`data/actions.db`, or `$ACTIONS_DB`) with the exact message that would be sent, and only a person can move it on. Nothing is sent yet.
 
 ```bash
 python -m merchant_ops.actions propose --since-days 30 --limit 10   # needs a key in .env
+python -m merchant_ops.actions list                                  # pending, with full message text
+python -m merchant_ops.actions approve 3 --by asha
+python -m merchant_ops.actions reject 4 --by asha --reason "customer already called"
+python -m merchant_ops.actions log                                   # who changed what, when
+```
+
+```
+pending ──approve──▶ approved ──▶ sent / failed / expired   (sending: next ticket)
+   ├─────reject────▶ rejected     (reason required)
+   └─────────────▶ expired       (order paid or failed again, or proposal > 3 days old)
 ```
 
 - **The merchant DB stays read-only.** Proposals live in a separate file we own, and the store refuses to open the merchant DB.
 - **Code writes the customer message.** One fixed template per recovery action (`actions.MESSAGE_TEMPLATES`), filled with facts from the tools. The model's rationale is shown to the approver, never to the customer. `flag_for_human` goes to the team, not the customer.
 - **One proposal per failure.** `UNIQUE(order_id, recovery, failed_at)` with `ON CONFLICT DO NOTHING`, so re-running triage is a no-op (even from two processes at once), while a new failed attempt gets a new proposal.
+- **Status moves only along `actions.TRANSITIONS`**, through one compare-and-set function, so two approvers can't both win and a rejected proposal can never be approved.
+- **Approval re-checks the facts.** If the customer has paid, the order failed again, or the proposal is stale, it becomes `expired` with the reason, instead of approved.
+- **Append-only audit log.** Every status change, including creation, is a row (who, when, from, to, note); database triggers refuse to update or delete them. There is no "approve all": a person approves each message.
 
-Next: approve/reject with an audit trail, then sending exactly once.
+Next: sending approved messages exactly once.
 
 ## Design decisions
 
@@ -126,7 +139,7 @@ Next: approve/reject with an audit trail, then sending exactly once.
 ```bash
 pip install -e ".[dev]"
 python -m merchant_ops.seed_db      # creates data/merchant.db
-pytest -v                           # 257 tests
+pytest -v                           # 309 tests
 python -m merchant_ops.mcp_server   # MCP server over stdio
 ```
 

@@ -3,8 +3,8 @@
 Triage (`triage.py`) only *suggests* a recovery per failed order. This module
 stores each suggestion as a **proposal**: a row with an ID, the facts it is
 based on, the exact message that would be sent, and a status. Every proposal
-starts as `pending`. Approving (ticket #15) and sending (ticket #16) come later;
-nothing here sends anything.
+starts as `pending`, and only a person can move it on (`approve` / `reject`).
+Sending comes in ticket #16; nothing here sends anything.
 
 Design rules:
 
@@ -17,6 +17,14 @@ Design rules:
   the tools returned (order ID, amount, reason). The model's rationale is kept
   for the approver but never reaches the customer. No contact details are
   stored: they are looked up at send time (ticket #16).
+- **Status moves only along `TRANSITIONS`.** One function, `transition`, changes
+  a status, with a compare-and-set UPDATE so two approvers can't both win, and
+  writes an `audit_log` row in the same transaction. The audit log is
+  append-only: database triggers refuse UPDATE and DELETE on it.
+- **Approval re-checks the facts.** A proposal is only approved if its order
+  is still failed on the same attempt it was proposed for, and the proposal is
+  younger than `MAX_PROPOSAL_AGE`. Otherwise it becomes `expired`, with the
+  reason in the audit log.
 - **Idempotency is enforced by the database.** A `UNIQUE(order_id, recovery,
   failed_at)` constraint plus `INSERT ... ON CONFLICT DO NOTHING` means one
   proposal per failure, however many times triage runs and even if two runs
@@ -25,6 +33,10 @@ Design rules:
   gets a new proposal.
 
 Run:  python -m merchant_ops.actions propose --since-days 30 --limit 10
+      python -m merchant_ops.actions list
+      python -m merchant_ops.actions approve 3 --by asha
+      python -m merchant_ops.actions reject 4 --by asha --reason "customer already called"
+      python -m merchant_ops.actions log
 """
 
 from __future__ import annotations
@@ -32,10 +44,11 @@ from __future__ import annotations
 import os
 import sqlite3
 from contextlib import closing
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from merchant_ops import tools
 from merchant_ops.seed_db import resolve_db_path
 from merchant_ops.triage import PLAYBOOK, RECOVERY_ACTIONS
 
@@ -103,7 +116,55 @@ CREATE TABLE IF NOT EXISTS proposals (
     created_at     TEXT    NOT NULL,
     UNIQUE (order_id, recovery, failed_at)
 );
+
+-- One row per status change, including creation (from_status NULL).
+CREATE TABLE IF NOT EXISTS audit_log (
+    id          INTEGER PRIMARY KEY,
+    proposal_id INTEGER NOT NULL REFERENCES proposals (id),
+    from_status TEXT,
+    to_status   TEXT    NOT NULL,
+    actor       TEXT    NOT NULL,   -- a person's name, or "triage" for creation
+    at          TEXT    NOT NULL,
+    note        TEXT                -- approval note, rejection or expiry reason
+);
+
+-- Append-only: history can be added to, never rewritten.
+CREATE TRIGGER IF NOT EXISTS audit_log_no_update BEFORE UPDATE ON audit_log
+BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS audit_log_no_delete BEFORE DELETE ON audit_log
+BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;
 """
+
+# Every status a proposal can have, and the only moves between them.
+# sent / failed / approved->expired are used by the sender (ticket #16).
+STATUSES = ("pending", "approved", "rejected", "expired", "sent", "failed")
+TRANSITIONS: frozenset[tuple[str, str]] = frozenset({
+    ("pending", "approved"),
+    ("pending", "rejected"),
+    ("pending", "expired"),
+    ("approved", "sent"),
+    ("approved", "failed"),
+    ("approved", "expired"),   # e.g. the customer paid before we sent
+})
+
+# A proposal older than this is not approved: the facts it was based on are
+# too old to trust, and the next triage run will propose again if still needed.
+MAX_PROPOSAL_AGE = timedelta(days=3)
+
+# Actor recorded on the audit row that creates a proposal.
+TRIAGE_ACTOR = "triage"
+
+
+class ProposalError(ValueError):
+    """A proposal can't be found or can't change status. The message is safe to show."""
+
+
+class ProposalNotFound(ProposalError):
+    pass
+
+
+class TransitionRefused(ProposalError):
+    pass
 
 
 def resolve_actions_path(store: str | Path | None = None) -> Path:
@@ -193,8 +254,120 @@ def propose_from_triage(triage_result: dict, *, store: str | Path | None = None,
             row = con.execute(
                 "SELECT * FROM proposals WHERE order_id = ? AND recovery = ? AND failed_at = ?",
                 (item["order_id"], item["recovery"], item["last_attempt_at"])).fetchone()
-            out["created" if cur.rowcount == 1 else "already_proposed"].append(dict(row))
+            if cur.rowcount == 1:
+                _audit(con, row["id"], None, "pending", TRIAGE_ACTOR, created_at,
+                       f"proposed from triage ({status})")
+                out["created"].append(dict(row))
+            else:
+                out["already_proposed"].append(dict(row))
     return out
+
+
+def _audit(con: sqlite3.Connection, proposal_id: int, from_status: str | None,
+           to_status: str, actor: str, at: str, note: str | None) -> None:
+    con.execute("INSERT INTO audit_log (proposal_id, from_status, to_status, actor, at, note) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (proposal_id, from_status, to_status, actor, at, note))
+
+
+def _get(con: sqlite3.Connection, proposal_id: int) -> dict:
+    row = con.execute("SELECT * FROM proposals WHERE id = ?", (proposal_id,)).fetchone()
+    if row is None:
+        raise ProposalNotFound(f"proposal {proposal_id} does not exist")
+    return dict(row)
+
+
+def transition(con: sqlite3.Connection, proposal_id: int, from_status: str, to_status: str,
+               *, actor: str, now: datetime, note: str | None = None) -> dict:
+    """The only way a proposal's status changes. Call inside a transaction (`with con:`).
+
+    Refuses moves not in TRANSITIONS. The UPDATE only matches if the status is
+    still `from_status` (compare-and-set), so if someone else changed it first,
+    this raises instead of overwriting their decision. Writes one audit row.
+    """
+    if (from_status, to_status) not in TRANSITIONS:
+        raise TransitionRefused(f"a {from_status} proposal can't become {to_status}")
+    if not actor or not actor.strip():
+        raise TransitionRefused("every status change needs an actor")
+    cur = con.execute("UPDATE proposals SET status = ? WHERE id = ? AND status = ?",
+                      (to_status, proposal_id, from_status))
+    if cur.rowcount != 1:
+        current = _get(con, proposal_id)["status"]  # raises ProposalNotFound if missing
+        raise TransitionRefused(f"proposal {proposal_id} is {current}, not {from_status}")
+    _audit(con, proposal_id, from_status, to_status, actor.strip(),
+           now.isoformat(timespec="seconds"), note)
+    return _get(con, proposal_id)
+
+
+def _expiry_reason(proposal: dict, now: datetime, *, db_path=None,
+                   max_age: timedelta = MAX_PROPOSAL_AGE) -> str | None:
+    """Why a proposal can no longer be approved, or None if its facts still hold.
+
+    Reads the merchant DB through the read-only tools. A DB error propagates:
+    if we can't check, we don't approve, and we don't expire either.
+    """
+    age = now - datetime.fromisoformat(proposal["created_at"])
+    if age > max_age:
+        return (f"proposal is {age.days} day(s) old (limit {max_age.days}); "
+                "the next triage run will propose again if still needed")
+    order = tools.get_order(proposal["order_id"], db_path=db_path)
+    if order is None or not order["payments"]:
+        return "order no longer found in the merchant data"
+    last = order["payments"][-1]
+    if last["status"] != "FAILED":
+        return "the customer has paid since this was proposed"
+    if last["attempted_at"] != proposal["failed_at"]:
+        return "the order failed again since this was proposed; a newer proposal replaces it"
+    return None
+
+
+def approve(proposal_id: int, *, approver: str, note: str | None = None,
+            store: str | Path | None = None, db_path=None, now: datetime | None = None,
+            max_age: timedelta = MAX_PROPOSAL_AGE) -> dict:
+    """Approve one pending proposal, after re-checking its facts.
+
+    Returns the updated proposal. If its facts no longer hold, it is moved to
+    `expired` instead and returned with an `expired_reason` key; the caller
+    must show that reason. There is deliberately no "approve all": each
+    message is approved by a person looking at it (ticket #17 keeps approval
+    out of reach of the model and MCP clients).
+    """
+    now = now or datetime.now()
+    with closing(connect_store(store)) as con:
+        proposal = _get(con, proposal_id)
+        if proposal["status"] != "pending":
+            raise TransitionRefused(f"proposal {proposal_id} is {proposal['status']}; "
+                                    "only pending proposals can be approved")
+        reason = _expiry_reason(proposal, now, db_path=db_path, max_age=max_age)
+        with con:
+            if reason:
+                expired = transition(con, proposal_id, "pending", "expired",
+                                     actor=approver, now=now, note=reason)
+                return {**expired, "expired_reason": reason}
+            return transition(con, proposal_id, "pending", "approved",
+                              actor=approver, now=now, note=note)
+
+
+def reject(proposal_id: int, *, approver: str, reason: str,
+           store: str | Path | None = None, now: datetime | None = None) -> dict:
+    """Reject one pending proposal. A reason is required, for the audit log."""
+    if not reason or not reason.strip():
+        raise TransitionRefused("a rejection needs a reason")
+    with closing(connect_store(store)) as con, con:
+        return transition(con, proposal_id, "pending", "rejected", actor=approver,
+                          now=now or datetime.now(), note=reason.strip())
+
+
+def audit_log(*, store: str | Path | None = None,
+              proposal_id: int | None = None) -> list[dict]:
+    """Audit rows, oldest first, optionally for one proposal."""
+    with closing(connect_store(store)) as con:
+        if proposal_id is None:
+            rows = con.execute("SELECT * FROM audit_log ORDER BY id").fetchall()
+        else:
+            rows = con.execute("SELECT * FROM audit_log WHERE proposal_id = ? ORDER BY id",
+                               (proposal_id,)).fetchall()
+    return [dict(r) for r in rows]
 
 
 def list_proposals(*, store: str | Path | None = None, status: str | None = None) -> list[dict]:
@@ -209,7 +382,7 @@ def list_proposals(*, store: str | Path | None = None, status: str | None = None
 
 
 def main(argv: list[str] | None = None) -> int:
-    """CLI: `python -m merchant_ops.actions propose --since-days 30 --limit 10`."""
+    """CLI: propose, list, approve, reject, log (see the module docstring)."""
     import argparse
     import json
     import logging
@@ -224,7 +397,22 @@ def main(argv: list[str] | None = None) -> int:
                                          "pending proposals (sends nothing).")
     pro.add_argument("--since-days", type=int, default=30, help="Look-back window (1-365).")
     pro.add_argument("--limit", type=int, default=10, help="Max orders to triage (1-50).")
+    lst = sub.add_parser("list", help="Show proposals with the exact message that would go out.")
+    lst.add_argument("--status", choices=STATUSES, default="pending")
+    apr = sub.add_parser("approve", help="Approve one pending proposal (re-checks the order).")
+    apr.add_argument("id", type=int)
+    apr.add_argument("--by", required=True, help="Your name, for the audit log.")
+    apr.add_argument("--note")
+    rej = sub.add_parser("reject", help="Reject one pending proposal.")
+    rej.add_argument("id", type=int)
+    rej.add_argument("--by", required=True, help="Your name, for the audit log.")
+    rej.add_argument("--reason", required=True)
+    log = sub.add_parser("log", help="Show the audit log.")
+    log.add_argument("--id", type=int, help="Only this proposal.")
     args = parser.parse_args(argv)
+
+    if args.command != "propose":
+        return _review_command(args)
 
     if not 1 <= args.since_days <= 365:
         parser.error("--since-days must be between 1 and 365")
@@ -249,6 +437,37 @@ def main(argv: list[str] | None = None) -> int:
           file=sys.stderr)
     if triage["status"] == "error":
         return 2 if triage["run"]["stop_reason"] == "llm_unavailable" else 1
+    return 0
+
+
+def _review_command(args) -> int:
+    """list / approve / reject / log. Prints JSON to stdout, a plain line to stderr."""
+    import json
+    import sys
+
+    def show(obj) -> None:
+        print(json.dumps(obj, indent=2, ensure_ascii=False))
+
+    try:
+        if args.command == "list":
+            show(list_proposals(status=args.status))
+        elif args.command == "log":
+            show(audit_log(proposal_id=args.id))
+        elif args.command == "reject":
+            p = reject(args.id, approver=args.by, reason=args.reason)
+            print(f"Proposal {p['id']} rejected.", file=sys.stderr)
+            show(p)
+        else:  # approve
+            p = approve(args.id, approver=args.by, note=args.note)
+            show(p)
+            if "expired_reason" in p:
+                print(f"Proposal {p['id']} was NOT approved and is now expired: "
+                      f"{p['expired_reason']}.", file=sys.stderr)
+                return 1
+            print(f"Proposal {p['id']} approved. Nothing was sent yet.", file=sys.stderr)
+    except ProposalError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
     return 0
 
 
