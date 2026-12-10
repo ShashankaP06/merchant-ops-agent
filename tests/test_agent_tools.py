@@ -80,7 +80,7 @@ def test_get_order_accepts_both_id_formats(db):
 def test_get_customer(db):
     cid = call("get_failed_payments", {"limit": 1}, db)["items"][0]["customer_id"]
     out = call("get_customer", {"customer_id": cid}, db)
-    assert "name" in out and "emails" in out
+    assert "name" in out and "has_email" in out  # contact details themselves: see test_privacy.py
 
 
 def test_summarize_failures(db):
