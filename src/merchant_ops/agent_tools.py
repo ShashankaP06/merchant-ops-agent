@@ -21,8 +21,9 @@ Safety comes from three layers:
 
 Privacy: every tool result passes through `model_view` before it leaves this
 module, so the model (a third-party LLM provider, except Ollama) only sees the
-customer data the documented policy allows (docs/privacy.md). `tools.py` and
-the MCP server are unchanged and still return the full record for humans.
+customer data the documented policy allows (docs/privacy.md). The MCP server
+calls `run_tool` too, so the same policy covers Claude Desktop and other MCP
+clients. `tools.py` is unchanged and still returns the full record to our code.
 
 `db_path` and `now` are not in the schemas: they are decided by our code
 (config and tests), never by the model.
@@ -44,8 +45,8 @@ _REASONS = "INSUFFICIENT_FUNDS, BANK_TIMEOUT, CARD_EXPIRED, UPI_PIN_INCORRECT, O
 _SINCE_DAYS = {
     "type": "integer",
     "minimum": 1,
-    "maximum": 365,
-    "description": "Look-back window in days (1 to 365). Default 30.",
+    "maximum": tools.MAX_SINCE_DAYS,
+    "description": f"Look-back window in days (1 to {tools.MAX_SINCE_DAYS}). Default 30.",
 }
 
 

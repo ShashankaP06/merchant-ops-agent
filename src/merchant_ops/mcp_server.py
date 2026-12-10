@@ -4,10 +4,15 @@ Run it over stdio:
 
     python -m merchant_ops.mcp_server
 
-Any MCP client (Claude Desktop, Claude Code, Cursor, the MCP Inspector, or our
-own agent in Week 2) can then call the four tools below. The docstrings are
-what the model reads when it decides which tool to use, so they are written
-for the model, not for humans.
+Any MCP client (Claude Desktop, Claude Code, Cursor, the MCP Inspector) can
+then call the four tools below.
+
+One source of truth (ticket #12, GitHub issue #20): this module is a thin
+adapter over `agent_tools`. Tool descriptions and parameter limits come from
+`agent_tools.TOOL_SCHEMAS`, and every call goes through `agent_tools.run_tool`,
+so validation, error messages and the privacy filter (`model_view`, see
+docs/privacy.md) are the same here as in our own agent. Change a tool there,
+not here. `tests/test_tool_contract.py` fails if the two ever drift.
 
 Tools never return None. When a record is missing, an ID is malformed or the
 database has not been seeded, they return {"error": "..."} with a message the
@@ -16,15 +21,14 @@ model can act on (retry with another ID, tell the user, and so on).
 
 from __future__ import annotations
 
-import sqlite3
-from collections.abc import Callable
-from functools import wraps
-from typing import Any
+import json
+from typing import Annotated
 
 from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
+from pydantic import Field
 
-from merchant_ops import tools
+from merchant_ops.agent_tools import TOOL_SCHEMAS, run_tool
 
 INSTRUCTIONS = """\
 Read-only access to an Indian D2C merchant's orders, payments and customers.
@@ -41,86 +45,51 @@ READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False,
                             idempotentHint=True, openWorldHint=False)
 
 
-def _safe(fn: Callable[..., dict]) -> Callable[..., dict]:
-    """Turn expected failures into {"error": ...} so the model gets a usable answer."""
-    @wraps(fn)
-    def wrapper(*args: Any, **kwargs: Any) -> dict:
-        try:
-            return fn(*args, **kwargs)
-        except ValueError as exc:  # bad input, e.g. an unrecognised order id
-            return {"error": str(exc)}
-        except sqlite3.OperationalError as exc:  # usually: DB file missing
-            return {"error": f"Merchant database unavailable ({exc}). "
-                             "Run `python -m merchant_ops.seed_db` or set MERCHANT_DB."}
-    return wrapper
+_DESCRIPTIONS = {s["function"]["name"]: s["function"]["description"] for s in TOOL_SCHEMAS}
+_PARAMS = {s["function"]["name"]: s["function"]["parameters"]["properties"] for s in TOOL_SCHEMAS}
 
 
-@mcp.tool(annotations=READ_ONLY)
-@_safe
-def get_failed_payments(since_days: int = 30, limit: int = 20, offset: int = 0) -> dict:
-    """List orders whose most recent payment attempt FAILED in the last `since_days` days,
-    newest first. Orders that failed and later succeeded on retry are excluded, so every
-    item is revenue currently lost.
-
-    Paginated: `limit` is capped at 50. The response has `total`, `limit`, `offset` and
-    `items`; fetch the next page with offset += limit while offset < total.
-    Each item: order_id, customer_id, amount_inr, failure_reason (INSUFFICIENT_FUNDS,
-    BANK_TIMEOUT, CARD_EXPIRED, UPI_PIN_INCORRECT, OTHER or UNKNOWN), attempts,
-    last_attempt_at (ISO 8601).
-
-    For totals or "top reason" questions use summarize_failures instead: it covers all
-    pages in one call.
-    """
-    if since_days < 1:
-        return {"error": "since_days must be at least 1."}
-    return tools.get_failed_payments(since_days=since_days, limit=limit, offset=offset)
+def _arg(tool: str, param: str) -> Field:
+    """A pydantic Field built from the agent schema, so MCP advertises the same limits."""
+    spec = _PARAMS[tool][param]
+    # strict: "5" or true is a wrong type, as in run_tool, not quietly turned into 5 or 1.
+    return Field(strict=True, ge=spec.get("minimum"), le=spec.get("maximum"),
+                 description=spec.get("description"))
 
 
-@mcp.tool(annotations=READ_ONLY)
-@_safe
-def get_order(order_id: str) -> dict:
-    """Get one order and its full payment-attempt history, oldest attempt first.
-
-    `order_id` accepts either format, e.g. "ORD-1001" or "ord_1001".
-    Returns order_id, customer_id, amount_inr, created_at and payments (each with
-    payment_id, status FAILED/SUCCESS/UNKNOWN, failure_reason, attempted_at).
-    Returns {"error": ...} if the ID is malformed or no such order exists.
-    """
-    order = tools.get_order(order_id)
-    if order is None:
-        return {"error": f"Order {tools.normalize_order_id(order_id)} not found."}
-    return order
+def _tool(name: str):
+    return mcp.tool(name=name, description=_DESCRIPTIONS[name], annotations=READ_ONLY)
 
 
-@mcp.tool(annotations=READ_ONLY)
-@_safe
-def get_customer(customer_id: int) -> dict:
-    """Get a customer's profile by numeric customer_id (as returned by get_failed_payments
-    or get_order).
-
-    Duplicate records for the same person (same name ignoring case, same phone) are
-    merged: the response has the canonical customer_id, name, all known emails, phone,
-    and duplicate_record_ids. Returns {"error": ...} if no such customer exists.
-    """
-    customer = tools.get_customer(customer_id)
-    if customer is None:
-        return {"error": f"Customer {customer_id} not found."}
-    return customer
+def _run(name: str, **args) -> dict:
+    """Every MCP call goes through the agent's dispatcher: one validator, one set of errors."""
+    return json.loads(run_tool(name, json.dumps(args)))
 
 
-@mcp.tool(annotations=READ_ONLY)
-@_safe
-def summarize_failures(since_days: int = 30) -> dict:
-    """Summarise revenue lost to failed payments in the last `since_days` days.
+@_tool("get_failed_payments")
+def get_failed_payments(
+    since_days: Annotated[int, _arg("get_failed_payments", "since_days")] = 30,
+    limit: Annotated[int, _arg("get_failed_payments", "limit")] = 20,
+    offset: Annotated[int, _arg("get_failed_payments", "offset")] = 0,
+) -> dict:
+    return _run("get_failed_payments", since_days=since_days, limit=limit, offset=offset)
 
-    Returns failed_orders, total_inr, and by_reason: {reason: {count, amount_inr}},
-    sorted by amount lost, largest first (so the first key is the top reason).
-    Covers every failed order, not one page. Use this for "how much did we lose" and
-    "what is the top reason" questions.
-    """
-    if since_days < 1:
-        return {"error": "since_days must be at least 1."}
-    return tools.summarize_failures(since_days=since_days)
+
+@_tool("get_order")
+def get_order(order_id: Annotated[str, _arg("get_order", "order_id")]) -> dict:
+    return _run("get_order", order_id=order_id)
+
+
+@_tool("get_customer")
+def get_customer(customer_id: Annotated[int, _arg("get_customer", "customer_id")]) -> dict:
+    return _run("get_customer", customer_id=customer_id)
+
+
+@_tool("summarize_failures")
+def summarize_failures(
+    since_days: Annotated[int, _arg("summarize_failures", "since_days")] = 30,
+) -> dict:
+    return _run("summarize_failures", since_days=since_days)
 
 
 def main() -> None:

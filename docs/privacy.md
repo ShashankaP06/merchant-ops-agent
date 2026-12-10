@@ -20,11 +20,11 @@ We drop the fields rather than mask them (`r***@gmail.com`). A mask still leaks 
 
 - `agent_tools.model_view(name, result)` is the single place that decides what part of a tool result the model may see. `run_tool` passes every result through it, so a tool cannot skip it. A new tool that returns personal data must be added to `_MODEL_VIEWS`. `tests/test_privacy.py` checks that no tool result contains a seeded email or phone.
 - `agent_tools.redact(text)` masks anything shaped like an email or an Indian phone number. `run_agent` applies it to the `arguments` and `result` of every trace entry, so traces are safe to log even if a model types personal data into its arguments.
-- `tools.py` is unchanged. Humans and our own code still get the full record from it.
+- `tools.py` is unchanged. Our own code still gets the full record from it.
 
 ## The MCP server
 
-`mcp_server.py` still returns the full record. Its client is a person's own Claude Desktop, and that person is looking up their own customers. Whether it should share the agent's policy is part of ticket #12 (keeping the MCP and agent tool definitions in sync). Note that the client's model provider does see this data, so the trade-off should be revisited there.
+Since ticket #12 (GitHub issue #20) the MCP server follows the same policy. Its tools call `run_tool`, so Claude Desktop and any other MCP client get `has_email`, `email_count` and `has_phone`, not the contact details. The reason is the same as for the agent: an MCP client sends tool results to its own model provider, which is a third party for the merchant. Our own code (for example the Week 3 reminder sender) reads the full record from `tools.py`. `tests/test_tool_contract.py` checks that both ways in return the same customer view.
 
 ## Not covered yet
 

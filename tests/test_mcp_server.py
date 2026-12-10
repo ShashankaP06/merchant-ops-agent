@@ -9,6 +9,7 @@ import pytest
 from mcp.client import Client
 from mcp.client.stdio import StdioServerParameters
 
+from merchant_ops import tools
 from merchant_ops.mcp_server import mcp
 from merchant_ops.seed_db import seed
 
@@ -81,13 +82,25 @@ def test_get_customer(use_db):
     ("get_order", {"order_id": "ORD-999999"}, "ORD-999999 not found"),
     ("get_order", {"order_id": "not-an-order"}, "Unrecognised order id"),
     ("get_customer", {"customer_id": 999999}, "Customer 999999 not found"),
-    ("get_failed_payments", {"since_days": 0}, "since_days"),
-    ("summarize_failures", {"since_days": -5}, "since_days"),
 ])
 def test_missing_or_bad_input_returns_error_not_empty(use_db, name, args, message):
     out = call(name, args)
     assert set(out) == {"error"}
     assert message in out["error"]
+
+
+@pytest.mark.parametrize("name,args", [
+    ("get_failed_payments", {"since_days": 0}),
+    ("summarize_failures", {"since_days": -5}),
+    ("summarize_failures", {"since_days": tools.MAX_SINCE_DAYS + 1}),
+])
+def test_out_of_range_input_is_refused_by_the_schema(use_db, name, args):
+    """The MCP layer checks the advertised schema before our code runs."""
+    async def go():
+        async with Client(mcp) as client:
+            return await client.call_tool(name, args)
+    result = anyio.run(go)
+    assert result.is_error and "since_days" in result.content[0].text
 
 
 def test_missing_database_returns_error(tmp_path, monkeypatch):
