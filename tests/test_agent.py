@@ -7,7 +7,7 @@ import pytest
 
 from merchant_ops.agent import (EMPTY_ANSWER, LLM_UNAVAILABLE_ANSWER, STEP_LIMIT_ANSWER,
                                  SYSTEM_PROMPT, WRAP_UP_PROMPT, run_agent)
-from merchant_ops.agent_tools import SYSTEM_ERROR_MESSAGE, TOOL_SCHEMAS
+from merchant_ops.agent_tools import AGENT_TOOL_SCHEMAS, SYSTEM_ERROR_MESSAGE
 from merchant_ops.providers import AllProvidersFailed
 from merchant_ops.seed_db import seed
 from fakes import FakeLLM, answer, calls, tool_call
@@ -35,7 +35,7 @@ def test_answer_with_no_tools(db):
     sent = llm.requests[0]
     assert sent["messages"] == [{"role": "system", "content": SYSTEM_PROMPT},
                                 {"role": "user", "content": "hi"}]
-    assert sent["tools"] == TOOL_SCHEMAS
+    assert sent["tools"] == AGENT_TOOL_SCHEMAS
 
 
 def test_one_tool_call_then_answer(db):
@@ -206,7 +206,7 @@ def test_works_with_real_llm_client_and_fake_transport(db):
 
     assert out["answer"] == "₹18,463.48 lost."
     assert out["provider"] == "groq"
-    assert bodies[0]["tools"] == TOOL_SCHEMAS
+    assert bodies[0]["tools"] == AGENT_TOOL_SCHEMAS
     assert bodies[1]["messages"][-1]["role"] == "tool"
     json.dumps(bodies[1])  # the whole request must still be JSON-serialisable
 

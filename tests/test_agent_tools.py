@@ -26,9 +26,10 @@ def call(name, args, db, **kw):
 
 # ---- schemas ----
 
-def test_four_tools_in_openai_format():
+def test_tools_in_openai_format():
     names = [s["function"]["name"] for s in TOOL_SCHEMAS]
-    assert names == ["get_failed_payments", "get_order", "get_customer", "summarize_failures"]
+    assert names == ["get_failed_payments", "get_order", "get_customer", "summarize_failures",
+                     "list_pending_actions", "propose_recovery"]
     for s in TOOL_SCHEMAS:
         assert s["type"] == "function"
         fn = s["function"]
@@ -41,14 +42,14 @@ def test_four_tools_in_openai_format():
 @pytest.mark.parametrize("schema", TOOL_SCHEMAS, ids=lambda s: s["function"]["name"])
 def test_schema_maps_to_real_function_and_params(schema):
     name = schema["function"]["name"]
-    fn = getattr(tools, name)
+    fn = agent_tools._REGISTRY[name]
     assert callable(fn)
     params = inspect.signature(fn).parameters
     for prop in schema["function"]["parameters"]["properties"]:
         assert prop in params, f"{name}: schema exposes {prop!r} but the function has no such param"
 
 
-@pytest.mark.parametrize("hidden", ["db_path", "now"])
+@pytest.mark.parametrize("hidden", ["db_path", "now", "store"])
 def test_internal_params_hidden_from_model(hidden):
     for s in TOOL_SCHEMAS:
         assert hidden not in s["function"]["parameters"]["properties"]
