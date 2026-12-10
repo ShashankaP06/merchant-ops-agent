@@ -50,8 +50,10 @@ flowchart LR
 |---|---|
 | `get_failed_payments` | Orders whose latest attempt failed, newest first, paginated (max 50) |
 | `get_order` | One order and its full payment-attempt history (either ID format) |
-| `get_customer` | Customer profile with duplicate records merged |
+| `get_customer` | Customer profile with duplicate records merged; contact details reduced to `has_email`/`has_phone` ([privacy](docs/privacy.md)) |
 | `summarize_failures` | Failed-order count and INR value by reason |
+
+Look-back windows (`since_days`) run from 1 to 365 days (`tools.MAX_SINCE_DAYS`). The MCP server and our agent share one definition of these tools (`agent_tools.TOOL_SCHEMAS` + `run_tool`), and `tests/test_tool_contract.py` fails if they drift.
 
 `summarize_failures` called from the [MCP Inspector](https://github.com/modelcontextprotocol/inspector): 19 failed orders worth ₹18,463, with bank timeouts the top reason by value.
 

@@ -135,6 +135,13 @@ def normalize_order_id(raw: str) -> str:
 
 MAX_PAGE = 50
 
+# Product decision (ticket #12, GitHub issue #20): the longest look-back window any
+# caller may ask for. One year covers "this month vs last year" questions, which is
+# what support triage needs. Anything older is an analytics question for the
+# warehouse, and an open-ended window would make summarize_failures scan everything.
+# Both the agent (agent_tools.TOOL_SCHEMAS) and the MCP server read this constant.
+MAX_SINCE_DAYS = 365
+
 
 def _iso(dt: datetime | None) -> str | None:
     return dt.isoformat(timespec="seconds") if dt else None
