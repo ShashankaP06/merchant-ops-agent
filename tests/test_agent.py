@@ -140,7 +140,7 @@ def test_unknown_tool_returns_error_and_model_recovers(db):
 
 def test_bad_arguments_return_error_not_crash(db):
     llm = FakeLLM(calls(tool_call("x", "get_customer", {"customer_id": "seven"})),
-                  answer("Which customer did you mean?"))
+                  answer("I assumed you meant customer 7: ..."))
     out = run("who is customer seven", llm, db)
     assert "must be of type integer" in json.loads(out["tool_calls"][0]["result"])["error"]
     assert out["stop_reason"] == "answered"
@@ -208,6 +208,13 @@ def test_blank_or_malformed_reply_gets_fallback_not_empty_string(db, response):
     out = run("q", FakeLLM(response), db)
     assert out["answer"] == EMPTY_ANSWER
     assert out["stop_reason"] == "empty_answer"  # logs must not say all went fine
+
+
+def test_system_prompt_says_assume_instead_of_asking():
+    # v1 is single-shot (decided in the review of #22): the merchant can't answer a question.
+    text = SYSTEM_PROMPT.lower()
+    assert "never end with a question" in text
+    assert "state the assumption" in text
 
 
 def test_system_prompt_forbids_leaking_internals():
