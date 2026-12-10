@@ -5,9 +5,10 @@ from datetime import datetime
 
 import pytest
 
-from merchant_ops.agent import (EMPTY_ANSWER, STEP_LIMIT_ANSWER, SYSTEM_PROMPT, WRAP_UP_PROMPT,
-                                 run_agent)
-from merchant_ops.agent_tools import TOOL_SCHEMAS
+from merchant_ops.agent import (EMPTY_ANSWER, LLM_UNAVAILABLE_ANSWER, STEP_LIMIT_ANSWER,
+                                 SYSTEM_PROMPT, WRAP_UP_PROMPT, run_agent)
+from merchant_ops.agent_tools import SYSTEM_ERROR_MESSAGE, TOOL_SCHEMAS
+from merchant_ops.providers import AllProvidersFailed
 from merchant_ops.seed_db import seed
 from fakes import FakeLLM, answer, calls, tool_call
 
@@ -208,3 +209,59 @@ def test_works_with_real_llm_client_and_fake_transport(db):
     assert bodies[0]["tools"] == TOOL_SCHEMAS
     assert bodies[1]["messages"][-1]["role"] == "tool"
     json.dumps(bodies[1])  # the whole request must still be JSON-serialisable
+
+
+# ---- errors that are ours to fix (ticket #13, GitHub #21) ----
+
+RAW_REASONS = "groq: HTTP 429 Too Many Requests; gemini: connection failed; ollama: not running"
+
+
+def test_all_providers_down_returns_a_calm_answer(db, caplog):
+    out = run("loss?", FakeLLM(AllProvidersFailed(RAW_REASONS)), db)
+
+    assert out == {"answer": LLM_UNAVAILABLE_ANSWER, "steps": 1, "tool_calls": [],
+                   "provider": None, "stop_reason": "llm_unavailable"}
+    for leak in ("groq", "gemini", "ollama", "429"):
+        assert leak not in json.dumps(out)
+    assert RAW_REASONS in caplog.text  # the developer still gets every reason
+
+
+def test_providers_failing_mid_run_keep_the_trace(db):
+    llm = FakeLLM(calls(tool_call("t1", "summarize_failures", {"since_days": 30})),
+                  AllProvidersFailed(RAW_REASONS))
+    out = run("loss?", llm, db)
+
+    assert out["stop_reason"] == "llm_unavailable"
+    assert out["answer"] == LLM_UNAVAILABLE_ANSWER
+    assert out["steps"] == 2 and out["provider"] == "fake"
+    assert [c["name"] for c in out["tool_calls"]] == ["summarize_failures"]
+
+
+def test_providers_failing_on_the_wrap_up_call(db):
+    tc = calls(tool_call("t1", "summarize_failures", {"since_days": 30}))
+    out = run("loss?", FakeLLM(tc, AllProvidersFailed(RAW_REASONS)), db, max_steps=1)
+    assert out["stop_reason"] == "llm_unavailable" and out["steps"] == 2
+
+
+def test_other_client_errors_still_raise(db):
+    """Only a provider outage is expected; a bug in our code must stay loud."""
+    with pytest.raises(TypeError):
+        run("hi", FakeLLM(TypeError("bug")), db)
+
+
+def test_missing_db_never_reaches_the_model_or_the_answer(tmp_path):
+    """The model only ever sees the calm text, so even a model that parrots tool
+    output word for word cannot show a merchant a command or a path."""
+    class Parrot(FakeLLM):
+        def chat(self, messages, tools=None):
+            if messages[-1]["role"] == "tool":
+                self.responses = [answer(messages[-1]["content"])]
+            return super().chat(messages, tools)
+
+    llm = Parrot(calls(tool_call("t1", "summarize_failures", {"since_days": 30})))
+    out = run_agent("loss?", llm, db_path=tmp_path / "nope.db", now=NOW)
+
+    sent = json.dumps(llm.requests)
+    for leak in ("seed_db", "MERCHANT_DB", str(tmp_path), "unable to open"):
+        assert leak not in sent and leak not in out["answer"]
+    assert SYSTEM_ERROR_MESSAGE in out["answer"]

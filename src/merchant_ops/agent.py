@@ -11,10 +11,14 @@ OpenAI-style response: `LLMClient` in production, a scripted fake in tests.
 
 from __future__ import annotations
 
+import logging
 from datetime import datetime
 from typing import Any, Protocol
 
 from merchant_ops.agent_tools import TOOL_SCHEMAS, redact, run_tool
+from merchant_ops.providers import AllProvidersFailed
+
+logger = logging.getLogger(__name__)
 
 SYSTEM_PROMPT = """\
 You are a payments operations assistant for an Indian online merchant.
@@ -42,6 +46,8 @@ WRAP_UP_PROMPT = ("You have reached the limit of lookups for this request. Do no
 STEP_LIMIT_ANSWER = ("Sorry, this question needed more lookups than I can do at once. "
                      "Try asking about a shorter time period or a single order.")
 EMPTY_ANSWER = "Sorry, I couldn't put together an answer this time. Please try asking again."
+LLM_UNAVAILABLE_ANSWER = ("The assistant is temporarily unavailable. "
+                          "Please try again in a few minutes.")
 
 
 class ChatClient(Protocol):
@@ -66,7 +72,9 @@ def run_agent(question: str, client: ChatClient, system_prompt: str = SYSTEM_PRO
     - tool_calls: a trace of {"step", "id", "name", "arguments", "result"} per call,
       with emails and phone numbers masked (safe to log),
     - stop_reason: "answered", "empty_answer" (blank or malformed reply, so the
-      answer is a fallback message) or "step_limit".
+      answer is a fallback message), "step_limit" or "llm_unavailable" (every
+      LLM provider failed: the raw reasons are logged, never returned, and the
+      answer is a calm fallback message).
 
     The model gets at most `max_steps` rounds with tools. If it is still asking
     for tools after that, it gets one final call told to answer with what it has,
@@ -83,9 +91,31 @@ def run_agent(question: str, client: ChatClient, system_prompt: str = SYSTEM_PRO
     ]
     trace: list[dict] = []
     provider = None
+    model_calls = 0
 
-    for step in range(1, max_steps + 1):
+    def chat() -> dict:
+        nonlocal model_calls, provider
+        model_calls += 1
         response = client.chat(messages, tools=TOOL_SCHEMAS)
+        provider = response.get("_provider", provider)
+        return response
+
+    try:
+        return _loop(messages, trace, chat, max_steps, db_path=db_path, now=now)
+    except AllProvidersFailed:
+        # The message lists each provider's raw reason (HTTP codes, hosts): ours
+        # to read in the log, not the merchant's. Keep the trace gathered so far.
+        logger.exception("all LLM providers failed after %d model call(s)", model_calls)
+        return {"answer": LLM_UNAVAILABLE_ANSWER, "steps": model_calls, "tool_calls": trace,
+                "provider": provider, "stop_reason": "llm_unavailable"}
+
+
+def _loop(messages: list[dict[str, Any]], trace: list[dict], chat, max_steps: int, *,
+          db_path, now: datetime | None) -> dict:
+    """The steps of `run_agent`. Fills `trace` in place, so a caller keeps it on failure."""
+    provider = None
+    for step in range(1, max_steps + 1):
+        response = chat()
         provider = response.get("_provider", provider)
         msg = _message(response)
         tool_calls = msg.get("tool_calls") or []
@@ -118,7 +148,7 @@ def run_agent(question: str, client: ChatClient, system_prompt: str = SYSTEM_PRO
     # reject a history containing tool calls when no tools are declared; any tool
     # calls in this reply are ignored.
     messages.append({"role": "user", "content": WRAP_UP_PROMPT})
-    response = client.chat(messages, tools=TOOL_SCHEMAS)
+    response = chat()
     provider = response.get("_provider", provider)
     msg = _message(response)
     text = "" if msg.get("tool_calls") else (msg.get("content") or "").strip()
@@ -132,7 +162,7 @@ def main(argv: list[str] | None = None) -> int:
     import json
     import sys
 
-    from merchant_ops.providers import AllProvidersFailed, LLMClient
+    from merchant_ops.providers import LLMClient
     from merchant_ops.triage import triage_failed_payments  # triage imports this module
 
     parser = argparse.ArgumentParser(prog="python -m merchant_ops.agent")
@@ -147,14 +177,17 @@ def main(argv: list[str] | None = None) -> int:
     if not 1 <= args.limit <= 50:
         parser.error("--limit must be between 1 and 50")
 
-    try:
-        result = triage_failed_payments(LLMClient(), since_days=args.since_days,
-                                        limit=args.limit)
-    except AllProvidersFailed as exc:  # developer-facing CLI, so the raw reasons help
-        print(f"All LLM providers failed: {exc}", file=sys.stderr)
-        return 2
+    # Developer details (raw provider reasons, tracebacks) go to stderr through
+    # logging; stdout carries only the merchant-safe result.
+    logging.basicConfig(level=logging.WARNING, stream=sys.stderr,
+                        format="%(levelname)s %(name)s: %(message)s")
+
+    result = triage_failed_payments(LLMClient(), since_days=args.since_days,
+                                    limit=args.limit)
     print(json.dumps(result, indent=2, ensure_ascii=False))
-    return 0 if result["status"] != "error" else 1
+    if result["status"] == "error":
+        return 2 if result["run"]["stop_reason"] == "llm_unavailable" else 1
+    return 0
 
 
 if __name__ == "__main__":

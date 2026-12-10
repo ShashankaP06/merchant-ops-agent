@@ -92,7 +92,8 @@ def test_summarize_failures(db):
 # ---- errors come back as {"error": ...}, never raised ----
 
 def assert_error(out, *fragments):
-    assert set(out) == {"error"}, out
+    """A "user" error: the model can fix it, so the message keeps its hint."""
+    assert out.get("kind") == "user" and set(out) == {"error", "kind"}, out
     for f in fragments:
         assert f in out["error"]
 
@@ -150,13 +151,43 @@ def test_unknown_customer(db):
     ("get_failed_payments", {}), ("get_order", {"order_id": "ORD-1001"}),
     ("get_customer", {"customer_id": 1}), ("summarize_failures", {}),
 ])
-def test_missing_db(tmp_path, name, args):
-    out = call(name, args, tmp_path / "nope.db")
-    assert_error(out, "database unavailable", "seed_db")
+def test_missing_db(tmp_path, name, args, caplog):
+    missing = tmp_path / "nope.db"
+    out = call(name, args, missing)
+
+    # The model gets the fixed, merchant-safe text and nothing it could repeat.
+    assert out == {"error": agent_tools.SYSTEM_ERROR_MESSAGE, "kind": "system"}
+    for leak in ("seed_db", "MERCHANT_DB", "python -m", str(tmp_path), "nope.db",
+                 "unable to open"):
+        assert leak not in json.dumps(out)
+    # The developer still gets the details.
+    assert "seed_db" in caplog.text and "unable to open database file" in caplog.text
 
 
-def test_unexpected_exception_is_caught(db, monkeypatch):
+def test_unexpected_exception_is_logged_not_returned(db, monkeypatch, caplog):
     def boom(**_):
-        raise RuntimeError("kaboom")
+        raise RuntimeError("kaboom at /srv/secret/path.py")
     monkeypatch.setitem(agent_tools._REGISTRY, "summarize_failures", boom)
-    assert_error(call("summarize_failures", {}, db), "RuntimeError", "kaboom")
+    out = call("summarize_failures", {}, db)
+
+    assert out == {"error": agent_tools.SYSTEM_ERROR_MESSAGE, "kind": "system"}
+    assert "kaboom" not in json.dumps(out) and "RuntimeError" not in json.dumps(out)
+    record = next(r for r in caplog.records if r.name == "merchant_ops.agent_tools")
+    assert record.levelname == "ERROR" and "summarize_failures" in record.getMessage()
+    assert "kaboom at /srv/secret/path.py" in caplog.text  # with the traceback
+    assert record.exc_info is not None
+
+
+def test_value_error_inside_a_tool_is_a_system_error(db, monkeypatch):
+    """Only argument problems are "user" errors; a ValueError from a bug is ours."""
+    def bug(**_):
+        raise ValueError("invalid literal for int() with base 10: 'x'")
+    monkeypatch.setitem(agent_tools._REGISTRY, "summarize_failures", bug)
+    out = call("summarize_failures", {}, db)
+    assert out["kind"] == "system" and "invalid literal" not in out["error"]
+
+
+def test_system_error_message_is_merchant_safe():
+    msg = agent_tools.SYSTEM_ERROR_MESSAGE
+    for word in ("seed", "MERCHANT_DB", "database", "Error", "/", "`"):
+        assert word not in msg

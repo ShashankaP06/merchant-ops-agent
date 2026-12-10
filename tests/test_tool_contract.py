@@ -106,7 +106,7 @@ def test_look_back_limit_is_the_product_constant():
 def test_same_error_for_the_same_bad_input(use_db, name, args):
     refused, out = via_mcp(name, args)
     assert not refused
-    assert set(out) == {"error"}
+    assert set(out) == {"error", "kind"} and out["kind"] == "user"
     assert out == via_agent(name, args)
 
 
@@ -114,7 +114,7 @@ def test_same_error_when_database_is_missing(tmp_path, monkeypatch):
     monkeypatch.setenv("MERCHANT_DB", str(tmp_path / "nope.db"))
     refused, out = via_mcp("summarize_failures", {})
     assert not refused
-    assert "seed_db" in out["error"]
+    assert out["kind"] == "system" and "seed_db" not in out["error"]
     assert out == via_agent("summarize_failures", {})
 
 

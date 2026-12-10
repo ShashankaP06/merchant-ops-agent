@@ -6,6 +6,9 @@ import json
 class FakeLLM:
     """Returns scripted OpenAI-style responses in order and records every request.
 
+    A scripted response that is an exception is raised instead, e.g.
+    AllProvidersFailed to simulate every provider being down.
+
     It only needs `chat()`: run_agent accepts anything with that method (duck typing),
     the same idea as the fake `transport` in test_providers.py.
     """
@@ -21,7 +24,10 @@ class FakeLLM:
         self.requests.append({"messages": copy.deepcopy(messages), "tools": tools})
         if not self.responses:
             raise AssertionError("FakeLLM ran out of scripted responses")
-        return {**self.responses.pop(0), "_provider": self.provider}
+        response = self.responses.pop(0)
+        if isinstance(response, Exception):  # script a provider outage
+            raise response
+        return {**response, "_provider": self.provider}
 
 
 def answer(text):

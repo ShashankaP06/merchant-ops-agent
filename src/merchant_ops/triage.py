@@ -148,8 +148,11 @@ def triage_failed_payments(client: ChatClient, since_days: int = 30, limit: int 
     issues: list[dict] = []
 
     if not orders:
+        problem = ("every LLM provider failed (details in the log)"
+                   if result["stop_reason"] == "llm_unavailable"
+                   else "no failed-payment data was fetched")
         return {"status": "error", "summary": UNAVAILABLE, "items": [],
-                "issues": [{"problem": "no failed-payment data was fetched"}], "run": run}
+                "issues": [{"problem": problem}], "run": run}
 
     try:
         if result["stop_reason"] != "answered":

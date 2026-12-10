@@ -15,9 +15,18 @@ Safety comes from three layers:
   required keys, wrong types and out-of-range numbers are rejected before any
   function runs. The schema is the single source of truth, so what we tell
   the model and what we enforce cannot drift apart.
-- Never raise: every failure becomes {"error": "..."} the model can read and
-  recover from (try another ID, tell the user). An exception would crash the
-  agent loop instead.
+- Never raise: every failure becomes {"error": "...", "kind": "..."}. An
+  exception would crash the agent loop instead.
+
+Errors have two kinds, because they have two audiences (ticket #13, GitHub
+issue #21):
+
+- "user": the model can fix it (bad ID, wrong argument, unknown tool). The
+  message keeps its recovery hint, since that is what lets the agent retry.
+- "system": we must fix it (database missing, a bug). The full detail and
+  traceback go to the log for developers; the model only gets the fixed,
+  merchant-safe `SYSTEM_ERROR_MESSAGE`, so it cannot repeat a command, file
+  path or raw exception text to a merchant.
 
 Privacy: every tool result passes through `model_view` before it leaves this
 module, so the model (a third-party LLM provider, except Ollama) only sees the
@@ -32,6 +41,7 @@ clients. `tools.py` is unchanged and still returns the full record to our code.
 from __future__ import annotations
 
 import json
+import logging
 import re
 import sqlite3
 from collections.abc import Callable
@@ -39,6 +49,13 @@ from datetime import datetime
 from typing import Any
 
 from merchant_ops import tools
+
+logger = logging.getLogger(__name__)
+
+# What the model sees for any error that is ours to fix. Fixed text on purpose:
+# nothing from the exception can reach it.
+SYSTEM_ERROR_MESSAGE = ("The merchant data is temporarily unavailable. Tell the user to try "
+                        "again later. Do not mention technical details.")
 
 _REASONS = "INSUFFICIENT_FUNDS, BANK_TIMEOUT, CARD_EXPIRED, UPI_PIN_INCORRECT, OTHER or UNKNOWN"
 
@@ -217,7 +234,14 @@ def redact(text: Any) -> Any:
 
 
 def _error(message: str) -> str:
-    return json.dumps({"error": message})
+    """An error the model can fix: the message is a recovery hint."""
+    return json.dumps({"error": message, "kind": "user"})
+
+
+def _system_error(name: str, what: str) -> str:
+    """An error we must fix: log everything (call inside `except`), return fixed text."""
+    logger.exception("tool %s failed: %s", name, what)
+    return json.dumps({"error": SYSTEM_ERROR_MESSAGE, "kind": "system"})
 
 
 def run_tool(name: str, arguments: str | None, *, db_path=None,
@@ -243,6 +267,13 @@ def run_tool(name: str, arguments: str | None, *, db_path=None,
                           "Send a JSON object.")
 
         _validate(name, args)
+        if "order_id" in args:
+            # Check the ID's shape up front, so a malformed ID is a "user" error
+            # and any ValueError from inside a tool is treated as a bug.
+            try:
+                tools.normalize_order_id(args["order_id"])
+            except ValueError as exc:
+                raise ToolArgumentError(str(exc)) from exc
 
         hidden: dict[str, Any] = {"db_path": db_path}
         if name in _ACCEPTS_NOW:
@@ -258,10 +289,10 @@ def run_tool(name: str, arguments: str | None, *, db_path=None,
 
         return json.dumps(model_view(name, result), default=str)
 
-    except ValueError as exc:  # ToolArgumentError, or a malformed order id
+    except ToolArgumentError as exc:  # bad arguments or a malformed order id
         return _error(str(exc))
-    except sqlite3.OperationalError as exc:  # usually: the DB file is missing
-        return _error(f"Merchant database unavailable ({exc}). "
-                      "Run `python -m merchant_ops.seed_db` or set MERCHANT_DB.")
-    except Exception as exc:  # last line of defence: the agent loop must keep running
-        return _error(f"Tool {name} failed unexpectedly: {type(exc).__name__}: {exc}")
+    except sqlite3.OperationalError:  # usually: the DB file is missing
+        return _system_error(name, "merchant database unavailable. Run "
+                             "`python -m merchant_ops.seed_db` or set MERCHANT_DB.")
+    except Exception:  # last line of defence: the agent loop must keep running
+        return _system_error(name, "unexpected exception")
