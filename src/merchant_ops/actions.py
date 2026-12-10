@@ -115,7 +115,7 @@ CREATE TABLE IF NOT EXISTS proposals (
     audience       TEXT    NOT NULL CHECK (audience IN ('customer', 'team')),
     message        TEXT    NOT NULL,   -- exactly what would be sent
     rationale      TEXT,               -- for the approver only, never sent
-    triage_status  TEXT    NOT NULL,   -- ok | fallback: was the rationale model-written?
+    triage_status  TEXT    NOT NULL,   -- source: ok | fallback (triage run) | tool (propose_recovery)
     status         TEXT    NOT NULL DEFAULT 'pending',
     created_at     TEXT    NOT NULL
 );
@@ -169,6 +169,11 @@ MAX_PROPOSAL_AGE = timedelta(days=3)
 
 # Actor recorded on the audit row that creates a proposal.
 TRIAGE_ACTOR = "triage"
+# Actor and source recorded for proposals made through the propose_recovery tool
+# (MCP clients). Approval stays a person's job either way.
+TOOL_ACTOR = "propose_recovery tool"
+TOOL_SOURCE = "tool"
+TOOL_RATIONALE = "Proposed through the propose_recovery tool; recovery picked by the playbook."
 
 
 class ProposalError(ValueError):
@@ -272,9 +277,17 @@ def propose_from_triage(triage_result: dict, *, store: str | Path | None = None,
                                "problem": f"triage status {status!r}: nothing to propose"})
         return out
 
+    return _store_items(triage_result.get("items") or [], source=status, actor=TRIAGE_ACTOR,
+                        note=f"proposed from triage ({status})", store=store, now=now)
+
+
+def _store_items(items: list, *, source: str, actor: str, note: str,
+                 store: str | Path | None, now: datetime | None) -> dict:
+    """Validate and insert items as pending proposals, one transaction, idempotently."""
+    out: dict[str, list] = {"created": [], "already_proposed": [], "skipped": []}
     created_at = (now or datetime.now()).isoformat(timespec="seconds")
     with closing(connect_store(store)) as con, con:  # one transaction for the batch
-        for item in triage_result.get("items") or []:
+        for item in items:
             problem = _skip_reason(item)
             if problem:
                 order_id = item.get("order_id") if isinstance(item, dict) else None
@@ -289,9 +302,11 @@ def propose_from_triage(triage_result: dict, *, store: str | Path | None = None,
                    ON CONFLICT DO NOTHING""",
                 (item["order_id"], item.get("customer_id"), item.get("amount_inr"),
                  item["failure_reason"], item["last_attempt_at"], item["recovery"],
-                 audience, message, item.get("rationale"), status, created_at))
+                 audience, message, item.get("rationale"), source, created_at))
             if cur.rowcount == 1:
                 row = _get(con, cur.lastrowid)
+                _audit(con, row["id"], None, "pending", actor, created_at, note)
+                out["created"].append(row)
             else:  # the live proposal that blocked the insert
                 row = con.execute(
                     f"""SELECT * FROM proposals WHERE order_id = ? AND recovery = ?
@@ -299,13 +314,61 @@ def propose_from_triage(triage_result: dict, *, store: str | Path | None = None,
                         ({", ".join("?" * len(RETRYABLE_STATUSES))})""",
                     (item["order_id"], item["recovery"], item["last_attempt_at"],
                      *RETRYABLE_STATUSES)).fetchone()
-            if cur.rowcount == 1:
-                _audit(con, row["id"], None, "pending", TRIAGE_ACTOR, created_at,
-                       f"proposed from triage ({status})")
-                out["created"].append(dict(row))
-            else:
                 out["already_proposed"].append(dict(row))
     return out
+
+
+class NotProposable(ProposalError):
+    """The order exists but has nothing to recover. The message is safe to show."""
+
+
+def propose_recovery(order_id: str, *, db_path=None, store: str | Path | None = None,
+                     now: datetime | None = None) -> dict | None:
+    """Propose the playbook recovery for one order (the propose_recovery tool).
+
+    The caller only names the order. Facts come from the read-only tools, the
+    action from PLAYBOOK, the message from MESSAGE_TEMPLATES, so a model or an
+    MCP client cannot choose what is sent or to whom. Idempotent: the same
+    failure is proposed once. The result is always `pending`; nothing here can
+    approve or send. Returns None if the order doesn't exist; raises
+    NotProposable if its latest payment attempt did not fail.
+    """
+    order = tools.get_order(order_id, db_path=db_path)
+    if order is None:
+        return None
+    last = order["payments"][-1] if order["payments"] else None
+    if last is None or last["status"] != "FAILED":
+        state = "has no payment attempts" if last is None else "was paid" \
+            if last["status"] == "SUCCESS" else "has no failed payment"
+        raise NotProposable(f"Order {order['order_id']} {state}, so there is nothing to recover.")
+    reason = last["failure_reason"] or "UNKNOWN"
+    item = {"order_id": order["order_id"], "customer_id": order["customer_id"],
+            "amount_inr": order["amount_inr"], "failure_reason": reason,
+            "last_attempt_at": last["attempted_at"],
+            "recovery": PLAYBOOK.get(reason, "flag_for_human"), "rationale": TOOL_RATIONALE}
+    out = _store_items([item], source=TOOL_SOURCE, actor=TOOL_ACTOR,
+                       note="proposed through the propose_recovery tool", store=store, now=now)
+    if out["skipped"]:  # can't happen with playbook-built items; never pass it through silently
+        raise NotProposable(f"Order {order['order_id']} could not be proposed: "
+                            f"{out['skipped'][0]['problem']}.")
+    created = bool(out["created"])
+    p = (out["created"] or out["already_proposed"])[0]
+    return {"proposal_id": p["id"], "created": created, "status": p["status"],
+            "order_id": p["order_id"], "amount_inr": p["amount_inr"],
+            "failure_reason": p["failure_reason"], "recovery": p["recovery"],
+            "audience": p["audience"], "message": p["message"],
+            "next_step": "A person must approve this in the ops CLI before anything is sent."
+                         if p["status"] == "pending" else
+                         f"This failure already has a proposal that is {p['status']}."}
+
+
+def pending_actions(*, limit: int = 20, store: str | Path | None = None) -> dict:
+    """Pending proposals for the list_pending_actions tool. No contact details exist here."""
+    keep = ("id", "order_id", "amount_inr", "failure_reason", "recovery", "audience",
+            "message", "created_at")
+    pending = list_proposals(store=store, status="pending")
+    return {"total": len(pending), "limit": limit,
+            "items": [{k: p[k] for k in keep} for p in pending[:limit]]}
 
 
 def _audit(con: sqlite3.Connection, proposal_id: int, from_status: str | None,

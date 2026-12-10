@@ -37,6 +37,8 @@ Contact details are used in exactly one place: `sending.send_approved`, after a 
 
 The outbox file holds full addresses, like a provider's delivery log would. It is under `data/`, which is git-ignored.
 
+The `propose_recovery` and `list_pending_actions` tools (ticket #17) return proposals, which hold no contact details, so MCP clients and models still never see an email or phone. `tests/test_privacy.py` covers them.
+
 ## Not covered yet
 
 - Personal data the merchant types into the question itself goes to the model as written.

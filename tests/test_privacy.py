@@ -90,19 +90,25 @@ def test_every_customer_is_clean(db, all_contacts):
 
 
 @pytest.mark.parametrize("name,args", [
-    ("get_failed_payments", {"limit": 100}), ("get_order", {"order_id": "ORD-1001"}),
-    ("summarize_failures", {}),
+    ("get_failed_payments", {"limit": 50}), ("get_order", {"order_id": "ORD-1001"}),
+    ("summarize_failures", {}), ("propose_recovery", {"order_id": "ORD-1120"}),
+    ("list_pending_actions", {}),
 ])
 def test_other_tools_carry_no_contacts(db, all_contacts, name, args):
     # If a tool ever starts returning contact details, this fails and points at
     # _MODEL_VIEWS, the one place the filter has to be added.
-    raw = run_tool(name, json.dumps(args), db_path=db, now=NOW)
+    store = db.parent / "privacy-actions.db"
+    run_tool("propose_recovery", json.dumps({"order_id": "ORD-1120"}),
+             db_path=db, store=store, now=NOW)  # so the pending list is not empty
+    raw = run_tool(name, json.dumps(args), db_path=db, store=store, now=NOW)
+    assert "error" not in json.loads(raw)
     assert_no_contacts(raw, all_contacts)
 
 
 def test_every_tool_is_covered_by_the_tests_above():
     names = {s["function"]["name"] for s in TOOL_SCHEMAS}
-    assert names == {"get_customer", "get_failed_payments", "get_order", "summarize_failures"}
+    assert names == {"get_customer", "get_failed_payments", "get_order", "summarize_failures",
+                     "propose_recovery", "list_pending_actions"}
     assert set(agent_tools._MODEL_VIEWS) <= names
 
 

@@ -34,8 +34,20 @@ customer data the documented policy allows (docs/privacy.md). The MCP server
 calls `run_tool` too, so the same policy covers Claude Desktop and other MCP
 clients. `tools.py` is unchanged and still returns the full record to our code.
 
-`db_path` and `now` are not in the schemas: they are decided by our code
-(config and tests), never by the model.
+`db_path`, `store` and `now` are not in the schemas: they are decided by our
+code (config and tests), never by the model.
+
+Write access (ticket #17, GitHub issue #30): `propose_recovery` is the only
+tool that writes, and all it can do is add a `pending` proposal to our own
+actions store. The caller names an order; code picks the action and the
+message. Nothing here can approve, reject or send: those functions live in
+`actions.py` / `sending.py`, are not in `_REGISTRY`, and are only reachable
+from the ops CLI that a person runs. `tests/test_write_boundary.py` keeps it
+that way.
+
+Our own question-answering agent gets `AGENT_TOOL_SCHEMAS`, the read-only
+subset: answering a question should never change anything. Triage creates
+proposals through code (`actions.propose_from_triage`), not through the model.
 """
 
 from __future__ import annotations
@@ -135,7 +147,44 @@ TOOL_SCHEMAS: list[dict] = [
         {"since_days": _SINCE_DAYS},
         [],
     ),
+    _fn(
+        "list_pending_actions",
+        "List recovery proposals waiting for a person to approve them, oldest first. Each "
+        "item has id, order_id, amount_inr, failure_reason, recovery, audience (customer or "
+        "team), the exact message that would be sent, and created_at. Read-only.",
+        {
+            "limit": {"type": "integer", "minimum": 1, "maximum": tools.MAX_PAGE,
+                      "description": f"Max items, 1 to {tools.MAX_PAGE}. Default 20."},
+        },
+        [],
+    ),
+    _fn(
+        "propose_recovery",
+        "Propose the standard recovery step for one failed order. The recovery action and "
+        "the customer message are chosen by the merchant's playbook, not by you. The "
+        "proposal is only PENDING: a person must approve it before anything is sent, and "
+        "no tool can approve or send. Calling it again for the same failure returns the "
+        "existing proposal (created=false). Fails if the order was paid.",
+        {
+            "order_id": {"type": "string",
+                         "description": "Order ID such as 'ORD-1001' ('ord_1001' also works)."},
+        },
+        ["order_id"],
+    ),
 ]
+
+def _list_pending_actions(limit: int = 20, *, store=None) -> dict:
+    from merchant_ops import actions  # lazy: actions -> triage -> agent -> this module
+    return actions.pending_actions(limit=limit, store=store)
+
+
+def _propose_recovery(order_id: str, *, db_path=None, store=None, now=None) -> dict | None:
+    from merchant_ops import actions
+    try:
+        return actions.propose_recovery(order_id, db_path=db_path, store=store, now=now)
+    except actions.NotProposable as exc:  # e.g. already paid: the caller can act on it
+        raise ToolArgumentError(str(exc)) from exc
+
 
 # The allow-list. Only these functions can ever be called by the model.
 _REGISTRY: dict[str, Callable[..., Any]] = {
@@ -143,10 +192,22 @@ _REGISTRY: dict[str, Callable[..., Any]] = {
     "get_order": tools.get_order,
     "get_customer": tools.get_customer,
     "summarize_failures": tools.summarize_failures,
+    "list_pending_actions": _list_pending_actions,
+    "propose_recovery": _propose_recovery,
 }
 
+# Tools that change state. Only adds a pending proposal; see the module docstring.
+WRITE_TOOLS = frozenset({"propose_recovery"})
+
+# What our own agent loop offers the model: everything except write tools.
+AGENT_TOOL_SCHEMAS: list[dict] = [s for s in TOOL_SCHEMAS
+                                  if s["function"]["name"] not in WRITE_TOOLS]
+AGENT_TOOLS = frozenset(s["function"]["name"] for s in AGENT_TOOL_SCHEMAS)
+
 # Which hidden context each tool accepts (our code supplies these, not the model).
-_ACCEPTS_NOW = {"get_failed_payments", "summarize_failures"}
+_ACCEPTS_NOW = {"get_failed_payments", "summarize_failures", "propose_recovery"}
+_ACCEPTS_STORE = {"list_pending_actions", "propose_recovery"}
+_NO_DB = {"list_pending_actions"}
 
 _SCHEMA_BY_NAME = {s["function"]["name"]: s["function"]["parameters"] for s in TOOL_SCHEMAS}
 
@@ -244,8 +305,8 @@ def _system_error(name: str, what: str) -> str:
     return json.dumps({"error": SYSTEM_ERROR_MESSAGE, "kind": "system"})
 
 
-def run_tool(name: str, arguments: str | None, *, db_path=None,
-             now: datetime | None = None) -> str:
+def run_tool(name: str, arguments: str | None, *, db_path=None, store=None,
+             now: datetime | None = None, allowed: frozenset[str] | None = None) -> str:
     """Run the tool the model asked for. Always returns a JSON string; never raises.
 
     `arguments` is the raw JSON string from the model's tool call. `db_path` and
@@ -253,8 +314,9 @@ def run_tool(name: str, arguments: str | None, *, db_path=None,
     the model.
     """
     try:
-        if name not in _REGISTRY:
-            return _error(f"Unknown tool {name!r}. Available tools: {', '.join(_REGISTRY)}.")
+        offered = [n for n in _REGISTRY if allowed is None or n in allowed]
+        if name not in offered:
+            return _error(f"Unknown tool {name!r}. Available tools: {', '.join(offered)}.")
 
         if arguments is not None and not isinstance(arguments, str):
             return _error(f"Arguments for {name} must be a JSON string, "
@@ -275,13 +337,15 @@ def run_tool(name: str, arguments: str | None, *, db_path=None,
             except ValueError as exc:
                 raise ToolArgumentError(str(exc)) from exc
 
-        hidden: dict[str, Any] = {"db_path": db_path}
+        hidden: dict[str, Any] = {} if name in _NO_DB else {"db_path": db_path}
         if name in _ACCEPTS_NOW:
             hidden["now"] = now
+        if name in _ACCEPTS_STORE:
+            hidden["store"] = store
         result = _REGISTRY[name](**args, **hidden)
 
         if result is None:  # get_order / get_customer: record does not exist
-            if name == "get_order":
+            if name in ("get_order", "propose_recovery"):
                 return _error(f"Order {tools.normalize_order_id(args['order_id'])} not found. "
                               "Check the ID, e.g. with get_failed_payments.")
             return _error(f"Customer {args['customer_id']} not found. Use a customer_id "

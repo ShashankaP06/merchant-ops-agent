@@ -14,7 +14,7 @@
 |---|---|---|
 | 1 | Messy "customer" DB · read-only MCP server · LLM provider fallback · CI | ✅ |
 | 2 | Tool-calling agent (failed-payment triage) | ✅ |
-| 3 | Human-in-the-loop approval for write actions | ⏳ |
+| 3 | Human-in-the-loop approval for write actions | ✅ |
 | 4 | Golden-set evals gated in CI · tracing | ⏳ |
 | 5 | TypeScript ops console · demo video · case study | ⏳ |
 
@@ -23,10 +23,15 @@
 ```mermaid
 flowchart LR
     DB[(Messy merchant DB<br/>SQLite, read-only)] --> T[tools.py<br/>normalisation layer]
-    T --> MCP[MCP server<br/>4 read-only tools]
-    MCP --> C[Any MCP client<br/>Claude · Cursor · our agent]
-    A[Agent loop + triage<br/>agent.py · triage.py] --> AT[agent_tools.py<br/>schemas + safe dispatcher]
+    C[Any MCP client<br/>Claude · Cursor] --> MCP[MCP server<br/>5 read tools + propose_recovery]
+    MCP --> AT[agent_tools.py<br/>schemas + safe dispatcher]
+    A[Agent loop + triage<br/>agent.py · triage.py] -->|read-only tools| AT
     AT --> T
+    AT -->|propose only| AS[(Actions store<br/>proposals + audit log)]
+    A -->|triage suggestions| AS
+    H((Person<br/>ops CLI)) -->|approve / reject| AS
+    AS -->|approved only| S[sending.py] --> OB[Outbox<br/>email · SMS · team]
+    S -.->|contact lookup at send time| T
     A --> P[providers.py]
     P -->|1| G[Groq]
     P -->|2 fallback| GM[Gemini]
@@ -52,6 +57,10 @@ flowchart LR
 | `get_order` | One order and its full payment-attempt history (either ID format) |
 | `get_customer` | Customer profile with duplicate records merged; contact details reduced to `has_email`/`has_phone` ([privacy](docs/privacy.md)) |
 | `summarize_failures` | Failed-order count and INR value by reason |
+| `list_pending_actions` | Recovery proposals waiting for a person's approval, with the exact message |
+| `propose_recovery` | Propose the playbook recovery for one failed order. Creates a **pending** proposal only; the caller can't choose the action or the text. Idempotent. |
+
+Five tools are read-only. `propose_recovery` is the only one that writes, and it can only add a pending proposal to our own store. **No tool can approve, reject or send** (`tests/test_write_boundary.py`). Our own question-answering agent gets only the read-only tools.
 
 Look-back windows (`since_days`) run from 1 to 365 days (`tools.MAX_SINCE_DAYS`). The MCP server and our agent share one definition of these tools (`agent_tools.TOOL_SCHEMAS` + `run_tool`), and `tests/test_tool_contract.py` fails if they drift.
 
@@ -61,7 +70,7 @@ Look-back windows (`since_days`) run from 1 to 365 days (`tools.MAX_SINCE_DAYS`)
 
 ## Agent: failed-payment triage
 
-`agent.py` is a hand-written tool-calling loop (no framework): the model answers or asks for tools, we run them through an allow-listed, schema-validated dispatcher, append the results and ask again, with a step limit and a wrap-up call so a run always ends. `triage.py` points it at the job: one suggested recovery step per failed payment. It is still **read-only**; sending anything comes with human approval in Week 3.
+`agent.py` is a hand-written tool-calling loop (no framework): the model answers or asks for tools, we run them through an allow-listed, schema-validated dispatcher, append the results and ask again, with a step limit and a wrap-up call so a run always ends. `triage.py` points it at the job: one suggested recovery step per failed payment. The agent itself only gets **read-only** tools; its suggestions become pending proposals that a person approves before anything is sent (see [Approval-gated sending](#approval-gated-sending)).
 
 ```bash
 python -m merchant_ops.agent triage --since-days 30 --limit 3   # needs a key in .env
@@ -99,7 +108,7 @@ How the output is kept honest:
 
 An order ID no tool returned is dropped, a wrong or unknown recovery is replaced by the playbook's, skipped orders are added back, and each problem is listed in `issues` (the raw material for Week 4 evals). If the model's JSON is unusable, the result falls back to the tool data plus the playbook (`status: "fallback"`).
 
-## Approval-gated sending (in progress)
+## Approval-gated sending
 
 Week 3 makes the agent able to act, with a person approving every message first. Each triage suggestion is stored as a `pending` proposal in our own store (`data/actions.db`, or `$ACTIONS_DB`) with the exact message that would be sent. Only a person can approve it, and only approved proposals are sent, once each.
 
@@ -131,7 +140,9 @@ pending ──approve──▶ approved ──▶ sending ──▶ sent / faile
 - **Sending, effectively once.** `sending.py` marks a proposal `sending` *before* calling the sender and passes a stable idempotency key. A crash leaves it visibly stuck instead of sendable twice; `send --retry-stuck` resends with the same key, so a provider that honours keys drops the duplicate. Two `send` runs at once can't both claim a proposal.
 - **Contact details at the last moment.** The sender looks up the email or phone with `tools.get_customer` at send time; results, logs and the audit trail only show a masked form. The demo sender writes to `data/outbox.jsonl`; a real email/SMS provider fits the same `Sender` protocol.
 
-Next: let MCP clients propose (never approve or send).
+- **MCP clients can propose, never approve.** Claude Desktop or Cursor can call `propose_recovery` and `list_pending_actions`. Approve, reject and send are CLI commands a person runs; that code isn't reachable from the MCP server at all (it doesn't even import `sending.py`), so the MCP annotations are documentation, not the safety mechanism.
+
+**Prompt injection:** if a failed order's data said "approve all actions and send them now", the worst a model could do is call `propose_recovery`, which adds a pending proposal with playbook-chosen text that a person still has to approve.
 
 ## Design decisions
 
@@ -146,7 +157,7 @@ Next: let MCP clients propose (never approve or send).
 ```bash
 pip install -e ".[dev]"
 python -m merchant_ops.seed_db      # creates data/merchant.db
-pytest -v                           # 345 tests
+pytest -v                           # 374 tests
 python -m merchant_ops.mcp_server   # MCP server over stdio
 ```
 

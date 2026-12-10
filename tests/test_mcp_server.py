@@ -14,7 +14,8 @@ from merchant_ops.agent_tools import SYSTEM_ERROR_MESSAGE
 from merchant_ops.mcp_server import mcp
 from merchant_ops.seed_db import seed
 
-TOOLS = {"get_failed_payments", "get_order", "get_customer", "summarize_failures"}
+TOOLS = {"get_failed_payments", "get_order", "get_customer", "summarize_failures",
+         "list_pending_actions", "propose_recovery"}
 
 
 @pytest.fixture(scope="module")
@@ -45,13 +46,15 @@ def list_tools(server=mcp):
     return anyio.run(go)
 
 
-def test_exposes_all_four_tools_as_read_only():
+def test_exposes_all_tools_with_the_right_annotations():
     tools = {t.name: t for t in list_tools()}
     assert set(tools) == TOOLS
     for t in tools.values():
         assert t.description, f"{t.name} needs a docstring: it is the model's prompt"
-        assert t.annotations.read_only_hint is True
+        # Only propose_recovery writes, and it never deletes or overwrites anything.
+        assert t.annotations.read_only_hint is (t.name != "propose_recovery")
         assert t.annotations.destructive_hint is False
+        assert t.annotations.idempotent_hint is True
 
 
 def test_summarize_failures(use_db):

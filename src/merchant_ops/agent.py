@@ -1,6 +1,7 @@
 """The tool-calling agent loop, built by hand with no framework.
 
-Each step sends the conversation plus TOOL_SCHEMAS to the model. The model
+Each step sends the conversation plus AGENT_TOOL_SCHEMAS (the read-only
+tools) to the model. The model
 either answers in plain text (we stop) or asks for tool calls (we run every
 call with `run_tool`, append the results and ask again). A step limit makes
 an endless loop impossible by construction.
@@ -15,7 +16,7 @@ import logging
 from datetime import datetime
 from typing import Any, Protocol
 
-from merchant_ops.agent_tools import TOOL_SCHEMAS, redact, run_tool
+from merchant_ops.agent_tools import AGENT_TOOL_SCHEMAS, AGENT_TOOLS, redact, run_tool
 from merchant_ops.providers import AllProvidersFailed
 
 logger = logging.getLogger(__name__)
@@ -96,7 +97,7 @@ def run_agent(question: str, client: ChatClient, system_prompt: str = SYSTEM_PRO
     def chat() -> dict:
         nonlocal model_calls, provider
         model_calls += 1
-        response = client.chat(messages, tools=TOOL_SCHEMAS)
+        response = client.chat(messages, tools=AGENT_TOOL_SCHEMAS)
         provider = response.get("_provider", provider)
         return response
 
@@ -137,7 +138,8 @@ def _loop(messages: list[dict[str, Any]], trace: list[dict], chat, max_steps: in
             fn = call.get("function") or {}
             name = fn.get("name", "")
             arguments = fn.get("arguments")
-            result = run_tool(name, arguments, db_path=db_path, now=now)
+            result = run_tool(name, arguments, db_path=db_path, now=now,
+                              allowed=AGENT_TOOLS)
             messages.append({"role": "tool", "tool_call_id": call.get("id"),
                              "content": result})
             # Traces get logged and stored, so scrub them too (see docs/privacy.md).
