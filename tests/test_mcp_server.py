@@ -10,6 +10,7 @@ from mcp.client import Client
 from mcp.client.stdio import StdioServerParameters
 
 from merchant_ops import tools
+from merchant_ops.agent_tools import SYSTEM_ERROR_MESSAGE
 from merchant_ops.mcp_server import mcp
 from merchant_ops.seed_db import seed
 
@@ -85,7 +86,7 @@ def test_get_customer(use_db):
 ])
 def test_missing_or_bad_input_returns_error_not_empty(use_db, name, args, message):
     out = call(name, args)
-    assert set(out) == {"error"}
+    assert out["kind"] == "user" and set(out) == {"error", "kind"}
     assert message in out["error"]
 
 
@@ -106,7 +107,10 @@ def test_out_of_range_input_is_refused_by_the_schema(use_db, name, args):
 def test_missing_database_returns_error(tmp_path, monkeypatch):
     monkeypatch.setenv("MERCHANT_DB", str(tmp_path / "nope.db"))
     out = call("summarize_failures")
-    assert "seed_db" in out["error"]
+    # MCP clients send results to their own model too, so they get the calm text;
+    # the details are in the server's log (stderr for a stdio server).
+    assert out == {"error": SYSTEM_ERROR_MESSAGE, "kind": "system"}
+    assert "seed_db" not in out["error"]
 
 
 def test_runs_as_module_over_stdio(db):

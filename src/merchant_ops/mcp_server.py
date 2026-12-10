@@ -14,9 +14,11 @@ so validation, error messages and the privacy filter (`model_view`, see
 docs/privacy.md) are the same here as in our own agent. Change a tool there,
 not here. `tests/test_tool_contract.py` fails if the two ever drift.
 
-Tools never return None. When a record is missing, an ID is malformed or the
-database has not been seeded, they return {"error": "..."} with a message the
-model can act on (retry with another ID, tell the user, and so on).
+Tools never return None. When a record is missing or an ID is malformed, they
+return {"error": "...", "kind": "user"} with a message the model can act on
+(retry with another ID, and so on). When the problem is ours (database not
+seeded, a bug) they return {"error": "...", "kind": "system"} with a fixed,
+calm message, and the details go to this server's log on stderr.
 """
 
 from __future__ import annotations

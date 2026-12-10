@@ -196,6 +196,25 @@ def test_no_data_fetched_is_an_error_with_a_merchant_safe_message(db):
     assert out["summary"] == UNAVAILABLE
 
 
+def test_providers_down_before_any_data_is_an_error(db):
+    from merchant_ops.providers import AllProvidersFailed
+    out = run(FakeLLM(AllProvidersFailed("groq: HTTP 429")), db)
+    assert out["status"] == "error" and out["summary"] == UNAVAILABLE
+    assert out["run"]["stop_reason"] == "llm_unavailable"
+    assert "LLM provider" in out["issues"][0]["problem"]
+    assert "groq" not in json.dumps(out)
+
+
+def test_providers_down_after_fetching_still_triages_from_the_playbook(db):
+    """Tools decide facts and code decides recovery, so an outage after the fetch
+    still gives the merchant a full answer, just without the model's wording."""
+    from merchant_ops.providers import AllProvidersFailed
+    out = run(FakeLLM(fetch(), AllProvidersFailed("groq: HTTP 429")), db)
+    assert out["status"] == "fallback"
+    assert out["run"]["stop_reason"] == "llm_unavailable"
+    assert len(out["items"]) == 3
+
+
 def test_parse_json_answer_rejects_text_without_json():
     with pytest.raises(ValueError):
         parse_json_answer("no json here")
@@ -223,7 +242,7 @@ def test_cli_prints_triage_json(tmp_path, monkeypatch, capsys):
     assert all(i["recovery"] in RECOVERY_ACTIONS for i in out["items"])
 
 
-def test_cli_reports_all_providers_down(monkeypatch, capsys):
+def test_cli_reports_all_providers_down(monkeypatch, capsys, caplog):
     from merchant_ops.providers import AllProvidersFailed
 
     class Down:
@@ -232,7 +251,13 @@ def test_cli_reports_all_providers_down(monkeypatch, capsys):
 
     monkeypatch.setattr("merchant_ops.providers.LLMClient", Down)
     assert agent.main(["triage"]) == 2
-    assert "All LLM providers failed" in capsys.readouterr().err
+    captured = capsys.readouterr()
+    out = json.loads(captured.out)  # stdout: the merchant-safe result only
+    assert out["status"] == "error" and out["summary"] == UNAVAILABLE
+    assert out["run"]["stop_reason"] == "llm_unavailable"
+    assert "groq" not in captured.out
+    # The developer's details go to the log (stderr when run from a terminal).
+    assert "groq: HTTP 429" in caplog.text
 
 
 def test_cli_rejects_bad_window():
