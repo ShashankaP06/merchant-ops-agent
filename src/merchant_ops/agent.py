@@ -14,7 +14,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Protocol
 
-from merchant_ops.agent_tools import TOOL_SCHEMAS, run_tool
+from merchant_ops.agent_tools import TOOL_SCHEMAS, redact, run_tool
 
 SYSTEM_PROMPT = """\
 You are a payments operations assistant for an Indian online merchant.
@@ -64,6 +64,7 @@ def run_agent(question: str, client: ChatClient, system_prompt: str = SYSTEM_PRO
     Returns {"answer", "steps", "tool_calls", "provider", "stop_reason"}:
     - steps: how many times the model was called,
     - tool_calls: a trace of {"step", "id", "name", "arguments", "result"} per call,
+      with emails and phone numbers masked (safe to log),
     - stop_reason: "answered", "empty_answer" (blank or malformed reply, so the
       answer is a fallback message) or "step_limit".
 
@@ -109,8 +110,9 @@ def run_agent(question: str, client: ChatClient, system_prompt: str = SYSTEM_PRO
             result = run_tool(name, arguments, db_path=db_path, now=now)
             messages.append({"role": "tool", "tool_call_id": call.get("id"),
                              "content": result})
+            # Traces get logged and stored, so scrub them too (see docs/privacy.md).
             trace.append({"step": step, "id": call.get("id"), "name": name,
-                          "arguments": arguments, "result": result})
+                          "arguments": redact(arguments), "result": redact(result)})
 
     # Budget spent: one wrap-up call. Tools stay declared because some providers
     # reject a history containing tool calls when no tools are declared; any tool

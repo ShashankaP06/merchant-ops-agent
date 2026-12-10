@@ -102,6 +102,7 @@ An order ID no tool returned is dropped, a wrong or unknown recovery is replaced
 - **Least privilege:** the DB is opened with `mode=ro`, so writes are impossible by construction, and a test proves it.
 - **Provider fallback:** Groq → Gemini → local Ollama, with retry and exponential backoff on 429/5xx. Free tiers rate-limit, and some customers require on-prem inference.
 - **No SDK lock-in:** all three providers speak the OpenAI-compatible API, so the client is standard-library only.
+- **Data minimisation:** the model sees `has_email` / `has_phone` flags, never a customer's email or phone, and agent traces are scrubbed before they can be logged. One filter (`agent_tools.model_view`) covers every tool. See [docs/privacy.md](docs/privacy.md).
 - **Normalise at the connector:** the agent never sees raw mess, which keeps prompts simple and evals stable.
 
 ## Run it

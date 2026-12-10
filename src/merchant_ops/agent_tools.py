@@ -19,6 +19,11 @@ Safety comes from three layers:
   recover from (try another ID, tell the user). An exception would crash the
   agent loop instead.
 
+Privacy: every tool result passes through `model_view` before it leaves this
+module, so the model (a third-party LLM provider, except Ollama) only sees the
+customer data the documented policy allows (docs/privacy.md). `tools.py` and
+the MCP server are unchanged and still return the full record for humans.
+
 `db_path` and `now` are not in the schemas: they are decided by our code
 (config and tests), never by the model.
 """
@@ -26,6 +31,7 @@ Safety comes from three layers:
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from collections.abc import Callable
 from datetime import datetime
@@ -93,7 +99,9 @@ TOOL_SCHEMAS: list[dict] = [
         "get_customer",
         "Get a customer's profile by numeric customer_id (as returned by get_failed_payments "
         "or get_order). Duplicate records for the same person are merged: returns the "
-        "canonical customer_id, name, all known emails, phone and duplicate_record_ids.",
+        "canonical customer_id, name, duplicate_record_ids and whether we have an email "
+        "(has_email, email_count) or phone (has_phone) for them. Contact details themselves "
+        "are never shown to you.",
         {
             "customer_id": {"type": "integer", "minimum": 1,
                             "description": "Numeric customer ID, e.g. 7."},
@@ -162,6 +170,51 @@ def _validate(name: str, args: Any) -> None:
             raise ToolArgumentError(f"Argument {key} must be <= {spec['maximum']}, got {value}.")
 
 
+# ---- what the model may see (data minimisation, see docs/privacy.md) ----
+
+def _customer_view(c: dict) -> dict:
+    """The model decides; our code contacts. So the model gets flags, not contact details."""
+    emails = c.get("emails") or []
+    return {
+        "customer_id": c.get("customer_id"),
+        "name": c.get("name"),
+        "duplicate_record_ids": c.get("duplicate_record_ids", []),
+        "has_email": bool(emails),
+        "email_count": len(emails),
+        "has_phone": bool(c.get("phone")),
+    }
+
+
+# Per-tool filters. A tool missing here passes through unchanged, so a new tool
+# that returns personal data must be added here (a test checks every tool).
+_MODEL_VIEWS: dict[str, Callable[[dict], dict]] = {
+    "get_customer": _customer_view,
+}
+
+
+def model_view(name: str, result: Any) -> Any:
+    """The single place that decides what part of a tool result the model may see."""
+    view = _MODEL_VIEWS.get(name)
+    return view(result) if view and isinstance(result, dict) else result
+
+
+_EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+# Indian mobile numbers as they appear in our data: optional +91 / 0091 / 91 / 0
+# prefix, then 10 digits starting 6-9, optionally split 5+5 by a space or dash.
+_PHONE_RE = re.compile(r"(?<![\w+])(?:(?:\+|00)?91[ -]?|0)?[6-9]\d{4}[ -]?\d{5}(?!\w)")
+
+
+def redact(text: Any) -> Any:
+    """Mask anything that looks like an email or phone in a string (non-strings pass through).
+
+    A safety net for traces and logs, on top of `model_view`: free text (a
+    model's arguments, an error message) can still carry personal data.
+    """
+    if not isinstance(text, str):
+        return text
+    return _PHONE_RE.sub("[phone]", _EMAIL_RE.sub("[email]", text))
+
+
 def _error(message: str) -> str:
     return json.dumps({"error": message})
 
@@ -202,7 +255,7 @@ def run_tool(name: str, arguments: str | None, *, db_path=None,
             return _error(f"Customer {args['customer_id']} not found. Use a customer_id "
                           "returned by get_failed_payments or get_order.")
 
-        return json.dumps(result, default=str)
+        return json.dumps(model_view(name, result), default=str)
 
     except ValueError as exc:  # ToolArgumentError, or a malformed order id
         return _error(str(exc))
