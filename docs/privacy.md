@@ -26,6 +26,17 @@ We drop the fields rather than mask them (`r***@gmail.com`). A mask still leaks 
 
 Since ticket #12 (GitHub issue #20) the MCP server follows the same policy. Its tools call `run_tool`, so Claude Desktop and any other MCP client get `has_email`, `email_count` and `has_phone`, not the contact details. The reason is the same as for the agent: an MCP client sends tool results to its own model provider, which is a third party for the merchant. Our own code (for example the Week 3 reminder sender) reads the full record from `tools.py`. `tests/test_tool_contract.py` checks that both ways in return the same customer view.
 
+## Sending (Week 3)
+
+Contact details are used in exactly one place: `sending.send_approved`, after a person has approved a proposal.
+
+- Proposals (`data/actions.db`) store no name, email or phone: only the order, amount, reason and the message text from code templates.
+- At send time, `sending.recipient` reads the customer with `tools.get_customer` (code, not the model) and picks the first email, else the phone. The latest record is used, so a corrected address is picked up.
+- The full address goes only to the sender (the local outbox in this repo, an email/SMS provider in production).
+- Everything else gets a masked form (`d***@example.com`, `******3210`): the send results, the CLI output and the audit log. Sender errors are logged through `redact`.
+
+The outbox file holds full addresses, like a provider's delivery log would. It is under `data/`, which is git-ignored.
+
 ## Not covered yet
 
 - Personal data the merchant types into the question itself goes to the model as written.

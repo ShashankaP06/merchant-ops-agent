@@ -54,19 +54,24 @@ def add_payment(db, order_id, status, at):
 
 # ---- the state machine is data ----
 
+PATH_TO = {"pending": [], "approved": [("pending", "approved")],
+           "sending": [("pending", "approved"), ("approved", "sending")]}
+
+
+
 def test_transitions_only_use_known_statuses():
     assert {s for pair in TRANSITIONS for s in pair} <= set(STATUSES)
-    # Terminal states never move again.
-    assert not any(src in {"rejected", "expired", "sent", "failed"} for src, _ in TRANSITIONS)
+    # Terminal states never move again; every non-terminal state has a way out.
+    assert {src for src, _ in TRANSITIONS} == set(PATH_TO)
 
 
 @pytest.mark.parametrize("src,dst", sorted(TRANSITIONS))
 def test_every_allowed_transition_works_and_is_audited(store, proposals, src, dst):
     pid = proposals[0]["id"]
     with closing_store(store) as con:
-        if src != "pending":
+        for a, b in PATH_TO[src]:  # walk an allowed path to `src` first
             with con:
-                transition(con, pid, "pending", src, actor="asha", now=LATER)
+                transition(con, pid, a, b, actor="asha", now=LATER)
         with con:
             row = transition(con, pid, src, dst, actor="asha", now=LATER, note="n")
     assert row["status"] == dst
