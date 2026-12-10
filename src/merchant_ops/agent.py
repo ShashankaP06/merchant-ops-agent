@@ -29,8 +29,16 @@ Rules:
 - Be concise. Answer the question that was asked.
 """
 
-STEP_LIMIT_ANSWER = ("Step limit reached: I could not finish this request within {n} steps. "
-                     "Try a narrower question.")
+# Sent as a user turn once the step budget is spent, so the model wraps up with
+# the data it already fetched instead of throwing it away.
+WRAP_UP_PROMPT = ("You have reached the limit of lookups for this request. Do not call any "
+                  "more tools. Answer the original question using only the results above, "
+                  "and say briefly what you could not check.")
+
+# Merchant-facing fallbacks: no engineering terms, always a next step.
+STEP_LIMIT_ANSWER = ("Sorry, this question needed more lookups than I can do at once. "
+                     "Try asking about a shorter time period or a single order.")
+EMPTY_ANSWER = "Sorry, I couldn't put together an answer this time. Please try asking again."
 
 
 class ChatClient(Protocol):
@@ -53,7 +61,12 @@ def run_agent(question: str, client: ChatClient, system_prompt: str = SYSTEM_PRO
     Returns {"answer", "steps", "tool_calls", "provider", "stop_reason"}:
     - steps: how many times the model was called,
     - tool_calls: a trace of {"step", "id", "name", "arguments", "result"} per call,
-    - stop_reason: "answered" or "step_limit".
+    - stop_reason: "answered", "empty_answer" (blank or malformed reply, so the
+      answer is a fallback message) or "step_limit".
+
+    The model gets at most `max_steps` rounds with tools. If it is still asking
+    for tools after that, it gets one final call told to answer with what it has,
+    so there are at most `max_steps + 1` model calls and never an endless loop.
 
     `db_path` and `now` go straight to `run_tool`; the model never sees or sets them.
     """
@@ -74,8 +87,10 @@ def run_agent(question: str, client: ChatClient, system_prompt: str = SYSTEM_PRO
         tool_calls = msg.get("tool_calls") or []
 
         if not tool_calls:
-            return {"answer": (msg.get("content") or "").strip(), "steps": step,
-                    "tool_calls": trace, "provider": provider, "stop_reason": "answered"}
+            text = (msg.get("content") or "").strip()
+            return {"answer": text or EMPTY_ANSWER, "steps": step, "tool_calls": trace,
+                    "provider": provider,
+                    "stop_reason": "answered" if text else "empty_answer"}
 
         # The assistant message that asked for the tools must come before their
         # results, or providers reject the next request. We rebuild it with only
@@ -94,5 +109,13 @@ def run_agent(question: str, client: ChatClient, system_prompt: str = SYSTEM_PRO
             trace.append({"step": step, "id": call.get("id"), "name": name,
                           "arguments": arguments, "result": result})
 
-    return {"answer": STEP_LIMIT_ANSWER.format(n=max_steps), "steps": max_steps,
+    # Budget spent: one wrap-up call. Tools stay declared because some providers
+    # reject a history containing tool calls when no tools are declared; any tool
+    # calls in this reply are ignored.
+    messages.append({"role": "user", "content": WRAP_UP_PROMPT})
+    response = client.chat(messages, tools=TOOL_SCHEMAS)
+    provider = response.get("_provider", provider)
+    msg = _message(response)
+    text = "" if msg.get("tool_calls") else (msg.get("content") or "").strip()
+    return {"answer": text or STEP_LIMIT_ANSWER, "steps": max_steps + 1,
             "tool_calls": trace, "provider": provider, "stop_reason": "step_limit"}

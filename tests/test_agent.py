@@ -5,7 +5,8 @@ from datetime import datetime
 
 import pytest
 
-from merchant_ops.agent import SYSTEM_PROMPT, run_agent
+from merchant_ops.agent import (EMPTY_ANSWER, STEP_LIMIT_ANSWER, SYSTEM_PROMPT, WRAP_UP_PROMPT,
+                                 run_agent)
 from merchant_ops.agent_tools import TOOL_SCHEMAS
 from merchant_ops.seed_db import seed
 
@@ -151,11 +152,27 @@ def test_max_steps_stops_a_model_that_never_stops(db):
     out = run("loop", llm, db, max_steps=3)
 
     assert out["stop_reason"] == "step_limit"
-    assert out["steps"] == 3
-    assert "Step limit reached" in out["answer"]
-    assert len(llm.requests) == 3          # the model was called exactly max_steps times
-    assert len(out["tool_calls"]) == 3     # and every call it asked for still ran
+    assert len(out["tool_calls"]) == 3     # 3 tool rounds ran...
+    assert len(llm.requests) == 4          # ...plus exactly one wrap-up call, then stop
+    assert out["steps"] == 4
+    # The wrap-up still calls tools, so it's ignored and the merchant gets a fallback.
+    assert out["answer"] == STEP_LIMIT_ANSWER
+    assert "step limit" not in out["answer"].lower()
     assert out["provider"] == "fake"
+
+
+def test_step_limit_wraps_up_with_data_already_fetched(db):
+    llm = FakeLLM(calls(tool_call("a", "summarize_failures", {"since_days": 30})),
+                  calls(tool_call("b", "get_failed_payments", {"offset": 20})),
+                  answer("You lost ₹18,463.48 across 19 orders; I couldn't list them all."))
+    out = run("loss and all orders?", llm, db, max_steps=2)
+
+    assert out["stop_reason"] == "step_limit"
+    assert out["answer"].startswith("You lost ₹18,463.48")
+    wrap_up = llm.requests[2]["messages"]
+    assert wrap_up[-1] == {"role": "user", "content": WRAP_UP_PROMPT}
+    # The fetched data is still in the conversation the model wraps up from.
+    assert json.loads(wrap_up[3]["content"])["total_inr"] == 18463.48
 
 
 def test_max_steps_must_be_positive(db):
@@ -178,6 +195,19 @@ def test_empty_tool_calls_list_counts_as_an_answer(db):
     out = run("q", llm, db)
     assert out["answer"] == "All good."
     assert out["stop_reason"] == "answered"
+
+
+@pytest.mark.parametrize("response", [
+    answer(""),
+    answer("   "),
+    {"choices": [{"message": {"role": "assistant", "content": None}}]},
+    {"choices": []},
+    {"error": {"message": "weird 200 body"}},
+], ids=["empty", "whitespace", "null", "no-choices", "no-message"])
+def test_blank_or_malformed_reply_gets_fallback_not_empty_string(db, response):
+    out = run("q", FakeLLM(response), db)
+    assert out["answer"] == EMPTY_ANSWER
+    assert out["stop_reason"] == "empty_answer"  # logs must not say all went fine
 
 
 def test_system_prompt_forbids_leaking_internals():
