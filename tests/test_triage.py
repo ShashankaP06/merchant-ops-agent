@@ -110,7 +110,7 @@ def test_invented_order_id_is_caught_and_dropped(db):
     out = run(FakeLLM(fetch(), triage_json(items)), db)
 
     assert "ORD-1999" not in [i["order_id"] for i in out["items"]]
-    assert {"order_id": "ORD-1999",
+    assert {"kind": "invented_id", "order_id": "ORD-1999",
             "problem": "order ID was not returned by any tool; dropped"} in out["issues"]
 
 
@@ -264,3 +264,39 @@ def test_cli_reports_all_providers_down(monkeypatch, capsys, caplog):
 def test_cli_rejects_bad_window():
     with pytest.raises(SystemExit):
         agent.main(["triage", "--since-days", "0"])
+
+
+# ---- found by the golden set (ticket #18) ----
+
+def test_an_empty_window_is_good_news_not_an_error(db):
+    """Before: zero failed orders looked the same as "no data fetched", so the
+    merchant was told triage failed when there was simply nothing to do."""
+    out = run(FakeLLM(fetch(since_days=1), triage_json([], summary="No failures today.")),
+              db, since_days=1)
+    assert out["status"] == "ok"
+    assert out["items"] == [] and out["issues"] == []
+    assert out["summary"] == "No failures today."
+
+
+def test_an_empty_window_with_unusable_output_still_says_nothing_to_do(db):
+    out = run(FakeLLM(fetch(since_days=1), answer("hmm")), db, since_days=1)
+    assert out["status"] == "fallback"
+    assert out["summary"].startswith("No failed payments")
+
+
+def test_a_tool_error_is_not_mistaken_for_an_empty_list(db):
+    bad_args = calls(tool_call("f1", "get_failed_payments", {"since_days": -5}))
+    out = run(FakeLLM(bad_args, triage_json([])), db)
+    assert out["status"] == "error"
+    assert out["issues"][0]["kind"] == "no_data"
+
+
+def test_every_issue_has_a_known_kind(db):
+    from merchant_ops.triage import ISSUE_KINDS
+    items = good_items()[:1] + [{"order_id": "ORD-1999", "recovery": "retry_payment"},
+                                {"order_id": "ORD-1010", "recovery": "call_the_bank"},
+                                "not an object"]
+    out = run(FakeLLM(fetch(), triage_json(items)), db)
+    kinds = [i["kind"] for i in out["issues"]]
+    assert set(kinds) <= set(ISSUE_KINDS)
+    assert {"invented_id", "unknown_recovery", "bad_item", "omitted"} <= set(kinds)

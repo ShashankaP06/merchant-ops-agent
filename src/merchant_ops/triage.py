@@ -13,7 +13,8 @@ Who decides what:
 
 The model's output is treated as untrusted input: an order ID no tool returned
 is dropped, a recovery that disagrees with the playbook is overridden, and
-every such problem is listed in `issues` so we can measure it later (evals).
+every such problem is listed in `issues`, with a stable `kind` from
+`ISSUE_KINDS`, so evals can count them (see `merchant_ops.evals`).
 
 Still read-only: this only *suggests* recoveries. `actions.propose_from_triage`
 turns them into pending proposals that a person must approve before anything
@@ -74,6 +75,20 @@ Rules:
   reply with {{"summary": "The payment data is unavailable right now.", "items": []}}.
 """
 
+# The `kind` of every entry in a triage result's `issues`. Stable names for
+# evals and dashboards; the `problem` text is for people and may be reworded.
+ISSUE_KINDS: dict[str, str] = {
+    "invented_id": "the model used an order ID no tool returned",
+    "duplicate": "the model listed the same order twice",
+    "bad_item": "an item in the model's answer is not a JSON object",
+    "unknown_recovery": "the model used a recovery action that does not exist",
+    "wrong_recovery": "the model's recovery disagrees with the playbook",
+    "omitted": "the model skipped an order the tools returned",
+    "unusable_output": "the model's answer could not be used at all",
+    "llm_unavailable": "every LLM provider failed",
+    "no_data": "the failed-payment list was never fetched",
+}
+
 UNAVAILABLE = "I couldn't complete the triage this time. Please try again in a few minutes."
 
 
@@ -91,9 +106,14 @@ def parse_json_answer(text: str) -> Any:
     return json.loads(text[start:end + 1])
 
 
-def _failed_orders_from_trace(trace: list[dict]) -> dict[str, dict]:
-    """Every order get_failed_payments really returned in this run, by order_id, in order."""
+def _failed_orders_from_trace(trace: list[dict]) -> tuple[dict[str, dict], bool]:
+    """Every order get_failed_payments really returned in this run, by order_id, in order.
+
+    Also says whether the list was fetched successfully at all, so "no failed
+    payments in this window" (good news) is not mistaken for "no data" (an error).
+    """
     seen: dict[str, dict] = {}
+    fetched = False
     for call in trace:
         if call["name"] != "get_failed_payments":
             continue
@@ -101,10 +121,13 @@ def _failed_orders_from_trace(trace: list[dict]) -> dict[str, dict]:
             result = json.loads(call["result"])
         except (TypeError, ValueError):
             continue
-        for item in result.get("items", []) if isinstance(result, dict) else []:
+        if not isinstance(result, dict) or not isinstance(result.get("items"), list):
+            continue  # a tool error, e.g. {"error": ..., "kind": ...}
+        fetched = True
+        for item in result["items"]:
             if isinstance(item, dict) and item.get("order_id"):
                 seen.setdefault(item["order_id"], item)
-    return seen
+    return seen, fetched
 
 
 def _item(order: dict, rationale: str) -> dict:
@@ -122,6 +145,8 @@ def _item(order: dict, rationale: str) -> dict:
 
 
 def _code_summary(items: list[dict]) -> str:
+    if not items:
+        return "No failed payments in this period, so no recovery steps are needed."
     total = sum(i["amount_inr"] or 0 for i in items)
     return f"{len(items)} failed orders worth ₹{total:,.2f} need a recovery step."
 
@@ -147,15 +172,17 @@ def triage_failed_payments(client: ChatClient, since_days: int = 30, limit: int 
     run = {"steps": result["steps"], "stop_reason": result["stop_reason"],
            "provider": result["provider"], "tool_calls": len(result["tool_calls"])}
 
-    orders = _failed_orders_from_trace(result["tool_calls"])
+    orders, fetched = _failed_orders_from_trace(result["tool_calls"])
     issues: list[dict] = []
 
-    if not orders:
-        problem = ("every LLM provider failed (details in the log)"
-                   if result["stop_reason"] == "llm_unavailable"
-                   else "no failed-payment data was fetched")
+    if not fetched:
+        if result["stop_reason"] == "llm_unavailable":
+            issue = {"kind": "llm_unavailable",
+                     "problem": "every LLM provider failed (details in the log)"}
+        else:
+            issue = {"kind": "no_data", "problem": "no failed-payment data was fetched"}
         return {"status": "error", "summary": UNAVAILABLE, "items": [],
-                "issues": [{"problem": problem}], "run": run}
+                "issues": [issue], "run": run}
 
     try:
         if result["stop_reason"] != "answered":
@@ -164,7 +191,7 @@ def triage_failed_payments(client: ChatClient, since_days: int = 30, limit: int 
         if not isinstance(parsed, dict) or not isinstance(parsed.get("items"), list):
             raise ValueError("answer has no items list")
     except ValueError as exc:  # json.JSONDecodeError is a ValueError
-        issues.append({"problem": f"unusable model output: {exc}"})
+        issues.append({"kind": "unusable_output", "problem": f"unusable model output: {exc}"})
         items = [_item(o, "") for o in list(orders.values())[:limit]]
         return {"status": "fallback", "summary": _code_summary(items), "items": items,
                 "issues": issues, "run": run}
@@ -173,15 +200,16 @@ def triage_failed_payments(client: ChatClient, since_days: int = 30, limit: int 
     done: set[str] = set()
     for raw in parsed["items"]:
         if not isinstance(raw, dict):
-            issues.append({"problem": "item is not an object", "item": raw})
+            issues.append({"kind": "bad_item", "problem": "item is not an object", "item": raw})
             continue
         order_id = str(raw.get("order_id", ""))
         if order_id not in orders:
-            issues.append({"order_id": order_id,
+            issues.append({"kind": "invented_id", "order_id": order_id,
                            "problem": "order ID was not returned by any tool; dropped"})
             continue
         if order_id in done:
-            issues.append({"order_id": order_id, "problem": "duplicate item; dropped"})
+            issues.append({"kind": "duplicate", "order_id": order_id,
+                           "problem": "duplicate item; dropped"})
             continue
 
         item = _item(orders[order_id], str(raw.get("rationale") or "").strip())
@@ -190,11 +218,11 @@ def triage_failed_payments(client: ChatClient, since_days: int = 30, limit: int 
             # The model's rationale argued for a different action; don't show it.
             item["rationale"] = RECOVERY_ACTIONS[item["recovery"]]
         if suggested not in RECOVERY_ACTIONS:
-            issues.append({"order_id": order_id,
+            issues.append({"kind": "unknown_recovery", "order_id": order_id,
                            "problem": f"unknown recovery action {suggested!r}; "
                                       f"used playbook action {item['recovery']!r}"})
         elif suggested != item["recovery"]:
-            issues.append({"order_id": order_id,
+            issues.append({"kind": "wrong_recovery", "order_id": order_id,
                            "problem": f"recovery {suggested!r} does not match the playbook "
                                       f"for {item['failure_reason']}; used {item['recovery']!r}"})
         items.append(item)
@@ -205,7 +233,7 @@ def triage_failed_payments(client: ChatClient, since_days: int = 30, limit: int 
         if len(items) >= limit:
             break
         if order_id not in done:
-            issues.append({"order_id": order_id,
+            issues.append({"kind": "omitted", "order_id": order_id,
                            "problem": "omitted by the model; added from the playbook"})
             items.append(_item(order, ""))
             done.add(order_id)
