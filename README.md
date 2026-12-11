@@ -151,7 +151,11 @@ Week 4 starts with a golden set: 17 cases with known right answers, scored by sm
 ```bash
 python -m merchant_ops.evals                 # scorecard + data/evals/report.json
 python -m merchant_ops.evals --case ask-total-30d
+python -m merchant_ops.evals --record --provider groq    # save real answers (needs keys)
+python -m merchant_ops.evals --replay                    # score them again, offline
 ```
+
+Real-model answers are recorded once into `evals/cassettes/` and replayed offline, so CI can measure the real model without keys. A replay refuses any request that differs from the recording (an edited prompt or tool schema), and a cassette holding a key, an email or a phone number is refused.
 
 The first run found a bug: a window with no failed payments was reported to the merchant as "I couldn't complete the triage". See [docs/evals.md](docs/evals.md).
 
@@ -168,7 +172,7 @@ The first run found a bug: a window with no failed payments was reported to the 
 ```bash
 pip install -e ".[dev]"
 python -m merchant_ops.seed_db      # creates data/merchant.db
-pytest -v                           # 433 tests
+pytest -v                           # 458 tests
 python -m merchant_ops.evals        # golden-set scorecard, offline
 python -m merchant_ops.mcp_server   # MCP server over stdio
 ```

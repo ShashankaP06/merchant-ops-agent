@@ -1,8 +1,15 @@
 """Run the golden set and print a scorecard.
 
-    python -m merchant_ops.evals                     # all cases, offline
+    python -m merchant_ops.evals                     # scripted model, offline (default)
+    python -m merchant_ops.evals --replay            # recorded real-model answers, offline
+    python -m merchant_ops.evals --record            # real providers, saves cassettes (needs keys)
+    python -m merchant_ops.evals --live              # real providers, saves nothing (needs keys)
     python -m merchant_ops.evals --case triage-7d    # one case (repeatable)
     python -m merchant_ops.evals --json              # print the JSON report instead
+
+Modes: a case runs in every mode unless it lists `"modes"`. Cases whose point
+is a scripted mistake or outage (an invented ID, prose instead of JSON, a
+provider failing) list `["scripted"]`: a real model can't be told to fail.
 
 Every run seeds its own throwaway merchant DB with a fixed clock (`FIXED_NOW`),
 so the right answers never move: CI seeds `data/merchant.db` with today's
@@ -20,12 +27,14 @@ import json
 import logging
 import sys
 import tempfile
+import time
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
 from merchant_ops.agent import ChatClient, run_agent
+from merchant_ops.evals import cassettes
 from merchant_ops.evals.scorers import SCORERS, Scorer, score
 from merchant_ops.evals.scripted import ScriptedModel
 from merchant_ops.seed_db import seed
@@ -38,6 +47,7 @@ REPORT = REPO / "data" / "evals" / "report.json"
 # The clock every golden answer was worked out against (same as tests/test_triage.py).
 FIXED_NOW = datetime(2026, 12, 1, 12, 0, 0)
 KINDS = ("triage", "ask")
+MODES = ("scripted", "replay", "record", "live")
 
 
 class GoldenSetError(ValueError):
@@ -59,6 +69,9 @@ def load_cases(path: str | Path = GOLDEN) -> list[dict]:
                 raise GoldenSetError(f"{path}:{n}: case has no {key!r}")
         if case["kind"] not in KINDS:
             raise GoldenSetError(f"{path}:{n}: kind must be one of {KINDS}, not {case['kind']!r}")
+        bad_modes = set(case.get("modes", MODES)) - set(MODES)
+        if bad_modes:
+            raise GoldenSetError(f"{path}:{n}: unknown mode(s) {sorted(bad_modes)}")
         if case["id"] in seen:
             raise GoldenSetError(f"{path}:{n}: duplicate case id {case['id']!r}")
         seen.add(case["id"])
@@ -110,8 +123,49 @@ def observe(case: dict, client: ChatClient, *, db_path, now: datetime) -> dict:
             "model_saw": [m.get("content") for m in tap.last_messages if m.get("role") == "tool"]}
 
 
+def runs_in(case: dict, mode: str) -> bool:
+    return mode in case.get("modes", MODES)
+
+
 def scripted_client(case: dict) -> ChatClient:
     return ScriptedModel(case["model"])
+
+
+def replay_client(directory=cassettes.CASSETTES):
+    def make(case: dict) -> ChatClient:
+        try:
+            return cassettes.ReplayClient.load(case["id"], directory)
+        except cassettes.CassetteError as exc:
+            return _Broken(exc)  # reported as this case's error, the rest still run
+    return make
+
+
+def real_client(provider: str | None = None) -> ChatClient:
+    """The production LLMClient, optionally limited to one provider (e.g. "groq")."""
+    from merchant_ops.providers import LLMClient, default_providers
+    providers = default_providers()
+    if provider:
+        providers = [p for p in providers if p.name == provider]
+        if not providers:
+            raise ValueError(f"unknown provider {provider!r}")
+    return LLMClient(providers=providers)
+
+
+def configured_providers(provider: str | None = None) -> list[str]:
+    """Names of the real providers that can be called (have a key, or need none)."""
+    from merchant_ops.providers import default_providers
+    return [p.name for p in default_providers()
+            if p.available and (provider is None or p.name == provider)]
+
+
+class _Broken:
+    """A client that fails on first use, so a bad cassette is one case's error."""
+
+    def __init__(self, exc: Exception):
+        self.exc = exc
+
+    def chat(self, messages, tools=None):
+        raise self.exc
 
 
 def run_case(case: dict, client: ChatClient, *, db_path, now: datetime,
@@ -129,11 +183,28 @@ def run_case(case: dict, client: ChatClient, *, db_path, now: datetime,
 
 
 def run_all(cases: list[dict], *, client_for: Callable[[dict], ChatClient] = scripted_client,
-            db_path=None, now: datetime = FIXED_NOW, mode: str = "scripted") -> dict:
-    """Run every case and build the JSON report. Deterministic, so two reports diff cleanly."""
+            db_path=None, now: datetime = FIXED_NOW, mode: str = "scripted",
+            after: Callable[[dict, ChatClient, dict], None] | None = None,
+            pause_s: float = 0.0) -> dict:
+    """Run every case that runs in `mode` and build the JSON report.
+
+    Deterministic for scripted and replay, so two reports diff cleanly.
+    `after(case, client, result)` runs after each case (recording uses it to
+    save the cassette); `pause_s` spaces out live calls for free-tier rate limits.
+    """
+    skipped = [c["id"] for c in cases if not runs_in(c, mode)]
+    cases = [c for c in cases if runs_in(c, mode)]
+    results = []
     with tempfile.TemporaryDirectory() as tmp:
         db = db_path or seed(Path(tmp) / "merchant.db", now=now)
-        results = [run_case(c, client_for(c), db_path=db, now=now) for c in cases]
+        for i, c in enumerate(cases):
+            if i and pause_s:
+                time.sleep(pause_s)
+            client = client_for(c)
+            result = run_case(c, client, db_path=db, now=now)
+            if after:
+                after(c, client, result)
+            results.append(result)
 
     by_scorer: dict[str, dict] = {}
     for r in results:
@@ -145,6 +216,7 @@ def run_all(cases: list[dict], *, client_for: Callable[[dict], ChatClient] = scr
     return {"mode": mode, "now": now.isoformat(),
             "summary": {"cases": len(results), "passed": counts["pass"],
                         "failed": counts["fail"], "errors": counts["error"],
+                        "skipped": skipped,
                         "by_scorer": {s.__name__: by_scorer[s.__name__]
                                       for s in SCORERS if s.__name__ in by_scorer}},
             "cases": results}
@@ -153,7 +225,10 @@ def run_all(cases: list[dict], *, client_for: Callable[[dict], ChatClient] = scr
 def render(report: dict) -> str:
     """The human-readable scorecard."""
     s = report["summary"]
-    lines = [f"Golden set: {s['cases']} cases ({report['mode']}, now={report['now']})", ""]
+    lines = [f"Golden set: {s['cases']} cases ({report['mode']}, now={report['now']})"]
+    if s["skipped"]:
+        lines.append(f"Skipped {len(s['skipped'])} scripted-only cases: {', '.join(s['skipped'])}")
+    lines.append("")
     width = max([len(r["id"]) for r in report["cases"]] + [4])
     for r in report["cases"]:
         mark = {"pass": "PASS", "fail": "FAIL", "error": "ERROR"}[r["result"]]
@@ -179,6 +254,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", default=str(REPORT), help="where to write the JSON report")
     parser.add_argument("--case", action="append", default=[], metavar="ID",
                         help="run only this case (repeatable)")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--replay", dest="mode", action="store_const", const="replay",
+                      help="answer from recorded cassettes (offline)")
+    mode.add_argument("--record", dest="mode", action="store_const", const="record",
+                      help="call real providers and save cassettes (needs keys in .env)")
+    mode.add_argument("--live", dest="mode", action="store_const", const="live",
+                      help="call real providers, save nothing (needs keys in .env)")
+    parser.set_defaults(mode="scripted")
+    parser.add_argument("--cassettes", default=str(cassettes.CASSETTES),
+                        help="cassette directory (replay/record)")
+    parser.add_argument("--provider", choices=["groq", "gemini", "ollama"],
+                        help="record/live: use only this provider, so one cassette set "
+                             "comes from one model")
+    parser.add_argument("--pause", type=float, default=0.0, metavar="SECONDS",
+                        help="record/live: wait between cases (free-tier rate limits)")
     parser.add_argument("--json", action="store_true", help="print the JSON report")
     parser.add_argument("--verbose", action="store_true",
                         help="show the agent's own log output (scripted outages log errors)")
@@ -200,7 +290,37 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         cases = [c for c in cases if c["id"] in args.case]
 
-    report = run_all(cases)
+    if args.mode in ("record", "live"):
+        if not configured_providers(args.provider):
+            print("error: no LLM provider is configured. Add GROQ_API_KEY or GEMINI_API_KEY "
+                  "to .env (see .env.example).", file=sys.stderr)
+            return 2
+
+    saved: list[str] = []
+
+    def save_cassette(case, client, result):
+        # A case whose provider failed has no complete recording: keep the old one.
+        if client.failure:
+            result.update(result="error", error=f"not saved: {client.failure} (the provider "
+                                                "failed; the previous cassette is kept)")
+        elif result["result"] != "error":
+            try:
+                cassettes.save(client.cassette(), args.cassettes)
+                saved.append(case["id"])
+            except cassettes.UnsafeCassette as exc:
+                result.update(result="error", error=f"not saved: {exc}")
+
+    if args.mode == "replay":
+        client_for = replay_client(args.cassettes)
+    elif args.mode in ("record", "live"):
+        def client_for(case):
+            client = real_client(args.provider)
+            return cassettes.RecordingClient(client, case["id"]) if args.mode == "record" else client
+    else:
+        client_for = scripted_client
+    report = run_all(cases, client_for=client_for, mode=args.mode,
+                     after=save_cassette if args.mode == "record" else None,
+                     pause_s=args.pause if args.mode in ("record", "live") else 0.0)
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -208,5 +328,7 @@ def main(argv: list[str] | None = None) -> int:
     print(json.dumps(report, indent=2, ensure_ascii=False) if args.json else render(report))
     if not args.json:
         print(f"Report: {out}")
+        if args.mode == "record":
+            print(f"Saved {len(saved)} cassette(s) to {args.cassettes}")
     s = report["summary"]
     return 2 if s["errors"] else 1 if s["failed"] else 0
