@@ -274,7 +274,7 @@ _MODEL_VIEWS: dict[str, Callable[[dict], dict]] = {
 def model_view(name: str, result: Any) -> Any:
     """The single place that decides what part of a tool result the model may see."""
     view = _MODEL_VIEWS.get(name)
-    return result  # PROOF ONLY: privacy filter disabled, reverted in the next commit
+    return view(result) if view and isinstance(result, dict) else result
 
 
 _EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
