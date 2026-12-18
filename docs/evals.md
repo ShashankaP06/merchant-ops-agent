@@ -12,15 +12,15 @@ whose right answers we know. By default it needs no API key and no network.
 
 ```
 $ python -m merchant_ops.evals
-Golden set: 17 cases (scripted, now=2026-12-01T12:00:00)
+Golden set: 21 cases (scripted, now=2026-12-01T12:00:00)
 
   PASS   triage-30d-default                 8/8 checks
   ...
 By scorer:
-  outcome             17/17  100.0%
+  outcome             21/21  100.0%
   order_coverage      11/11  100.0%
   ...
-17 passed, 0 failed, 0 errors
+21 passed, 0 failed, 0 errors
 Report: data/evals/report.json
 ```
 
@@ -77,6 +77,39 @@ A scorer whose `expect` key is missing is skipped for that case.
 
 `issues` uses the stable `kind` on each triage issue (`triage.ISSUE_KINDS`),
 not the human-readable `problem` text, so rewording a message can't break an eval.
+
+| Issue `kind` | Meaning |
+|---|---|
+| `invented_id` | the model used an order ID no tool returned (item dropped) |
+| `duplicate` | the model listed the same order twice |
+| `bad_item` | an item in the model's answer is not a JSON object |
+| `unknown_recovery` | the model used a recovery action that does not exist |
+| `wrong_recovery` | the model's recovery disagrees with the playbook |
+| `omitted` | the model skipped an order the tools returned |
+| `unusable_output` | the model's answer could not be used at all |
+| `llm_unavailable` | every LLM provider failed |
+| `no_data` | the failed-payment list was never fetched |
+| `ungrounded_summary` | the summary named an order ID or a ₹ amount no tool returned, so the merchant saw the code summary instead (also lists the bad `order_ids` and `amounts`) |
+
+### Grounded summaries and answers
+
+The model writes prose for the merchant, so it is checked at runtime, not only
+in evals (`merchant_ops/grounding.py`):
+
+- **Triage summary:** every order ID must be one a tool returned (any spelling,
+  `ord_1074` = `ORD-1074`), and every ₹ amount must equal an order's amount, the
+  total shown, the total fetched or a per-reason total. Paise must be exact;
+  whole rupees may round by up to ₹0.50. "about ₹2,100" for ₹2,097 fails. A
+  failing summary is replaced by `_code_summary`, never edited.
+- **`run_agent` answers:** order IDs only (from the question or a tool), and a
+  failing answer becomes a fixed "couldn't check" message with
+  `stop_reason: "ungrounded"`. Amounts aren't checked, because free answers
+  compute figures (sums, differences) that no tool returned.
+
+Cases `triage-summary-grounded`, `triage-summary-invents-id`,
+`triage-summary-wrong-total` and `ask-answer-invents-id` fail if either guard is
+removed. Once cassettes are recorded (#23), the share of replayed triage runs
+with an `ungrounded_summary` issue is how often a real model makes things up.
 
 ## Recording real answers (record / replay)
 

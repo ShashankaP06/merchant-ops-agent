@@ -17,7 +17,7 @@ import logging
 from datetime import datetime
 from typing import Any, Protocol
 
-from merchant_ops import tracing
+from merchant_ops import grounding, tracing
 from merchant_ops.agent_tools import AGENT_TOOL_SCHEMAS, AGENT_TOOLS, redact, run_tool
 from merchant_ops.providers import AllProvidersFailed
 
@@ -51,6 +51,9 @@ STEP_LIMIT_ANSWER = ("Sorry, this question needed more lookups than I can do at 
 EMPTY_ANSWER = "Sorry, I couldn't put together an answer this time. Please try asking again."
 LLM_UNAVAILABLE_ANSWER = ("The assistant is temporarily unavailable. "
                           "Please try again in a few minutes.")
+UNGROUNDED_ANSWER = ("Sorry, I couldn't check every order in that answer against your data, "
+                     "so I won't show it. Please try asking again, or ask about one order "
+                     "at a time.")
 
 
 class ChatClient(Protocol):
@@ -68,18 +71,32 @@ def _message(response: dict) -> dict:
 
 def run_agent(question: str, client: ChatClient, system_prompt: str = SYSTEM_PROMPT,
               max_steps: int = 8, *, db_path=None, now: datetime | None = None,
-              tracer: tracing.Tracer | None = None) -> dict:
+              tracer: tracing.Tracer | None = None, check_order_ids: bool = True) -> dict:
     """Answer `question`, letting the model call tools for at most `max_steps` model calls.
 
-    Returns {"answer", "steps", "tool_calls", "provider", "stop_reason", "run_id"}:
+    Returns {"answer", "steps", "tool_calls", "provider", "stop_reason", "ungrounded_ids",
+    "run_id"}:
     - steps: how many times the model was called,
     - tool_calls: a trace of {"step", "id", "name", "arguments", "result"} per call,
       with emails and phone numbers masked (safe to log),
     - stop_reason: "answered", "empty_answer" (blank or malformed reply, so the
       answer is a fallback message), "step_limit" or "llm_unavailable" (every
       LLM provider failed: the raw reasons are logged, never returned, and the
-      answer is a calm fallback message),
+      answer is a calm fallback message) or "ungrounded" (see below),
+    - ungrounded_ids: order IDs the model's answer named that neither the
+      question nor any tool result contains (empty when grounded),
     - run_id: the trace this run was recorded in (see tracing.py).
+
+    Grounding (ticket #22): with `check_order_ids` (the default), an answer that
+    names an order ID that is not in the question or in any tool result of this
+    run is never shown. The merchant gets `UNGROUNDED_ANSWER` instead, and
+    stop_reason is "ungrounded"; the IDs go to the log and the trace. Amounts
+    are deliberately *not* checked here: free answers legitimately compute new
+    figures (sums of a few reasons, differences between periods) that no tool
+    returned, so an allow-list would throw away correct answers. Triage, whose
+    numbers are fully known, checks amounts too (see `merchant_ops.grounding`).
+    Triage passes `check_order_ids=False` because it validates its own JSON
+    answer item by item.
 
     The model gets at most `max_steps` rounds with tools. If it is still asking
     for tools after that, it gets one final call told to answer with what it has,
@@ -98,11 +115,31 @@ def run_agent(question: str, client: ChatClient, system_prompt: str = SYSTEM_PRO
             tracing.OPERATION: "invoke_agent", "question": question,
             "max_steps": max_steps}) as span:
         result = _run(question, client, system_prompt, max_steps, db_path=db_path, now=now)
+        result["ungrounded_ids"] = []
+        if check_order_ids and result["stop_reason"] in ("answered", "step_limit"):
+            result = _ground(question, result)
+            if result["ungrounded_ids"]:
+                span.set(ungrounded_ids=result["ungrounded_ids"])
         span.set(stop_reason=result["stop_reason"], steps=result["steps"],
                  **{tracing.PROVIDER: result["provider"]})
         if result["stop_reason"] == "llm_unavailable":
             span.fail("llm_unavailable")
         return {**result, "run_id": tracing.current_run_id()}
+
+
+def _ground(question: str, result: dict) -> dict:
+    """Replace an answer that names an order ID nothing in this run returned."""
+    known = grounding.order_ids_in(question)
+    for value in grounding.tool_results(result["tool_calls"]):
+        known |= grounding.order_ids_in(value)
+    bad = grounding.check_text(result["answer"], known_ids=known,
+                               allowed_amounts=None)["order_ids"]
+    if not bad:
+        return result
+    logger.warning("answer replaced: it named order ID(s) %s that no tool returned",
+                   ", ".join(bad))
+    return {**result, "answer": UNGROUNDED_ANSWER, "stop_reason": "ungrounded",
+            "ungrounded_ids": bad}
 
 
 def _run(question: str, client: ChatClient, system_prompt: str, max_steps: int, *,
