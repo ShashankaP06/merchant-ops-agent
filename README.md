@@ -16,7 +16,17 @@
 | 2 | Tool-calling agent (failed-payment triage) | ✅ |
 | 3 | Human-in-the-loop approval for write actions | ✅ |
 | 4 | Golden-set evals gated in CI · tracing | ✅ |
-| 5 | TypeScript ops console · demo video · case study | ⏳ |
+| 5 | Grounded summaries · real-model evals in CI · ops API + TypeScript console · demo video · case study | ⏳ |
+
+### Week 5 plan
+
+| Ticket | Goal |
+|---|---|
+| [#22](https://github.com/ShashankaP06/merchant-ops-agent/issues/43) | Stop the triage summary from inventing order IDs or amounts |
+| [#23](https://github.com/ShashankaP06/merchant-ops-agent/issues/44) | Record real model answers and gate CI on them |
+| [#24](https://github.com/ShashankaP06/merchant-ops-agent/issues/45) | Serve proposals over a small, authenticated HTTP API |
+| [#25](https://github.com/ShashankaP06/merchant-ops-agent/issues/46) | Build a TypeScript console to review and approve proposals |
+| [#26](https://github.com/ShashankaP06/merchant-ops-agent/issues/47) | Write the case study and record the demo |
 
 ## Architecture
 
@@ -146,7 +156,7 @@ pending ──approve──▶ approved ──▶ sending ──▶ sent / faile
 
 ## Evals
 
-Week 4 starts with a golden set: 17 cases with known right answers, scored by small pure functions (right orders, playbook recovery, no invented order IDs, no contact details, tool use, the kinds of model mistakes triage had to fix). It runs offline against a fixed seeded DB, so the answers never move.
+The evals start from a golden set: 17 cases with known right answers, scored by small pure functions (right orders, playbook recovery, no invented order IDs, no contact details, tool use, the kinds of model mistakes triage had to fix). It runs offline against a fixed seeded DB, so the answers never move.
 
 ```bash
 python -m merchant_ops.evals                 # scorecard + data/evals/report.json
@@ -197,7 +207,7 @@ Attributes are redacted like every other log (no emails, phones or keys), attrib
 ```bash
 pip install -e ".[dev]"
 python -m merchant_ops.seed_db      # creates data/merchant.db
-pytest -v                           # 481 tests
+pytest -v                           # 503 tests
 python -m merchant_ops.evals        # golden-set scorecard, offline
 python -m merchant_ops.mcp_server   # MCP server over stdio
 ```
