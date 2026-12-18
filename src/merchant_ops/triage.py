@@ -28,6 +28,7 @@ import re
 from datetime import datetime
 from typing import Any
 
+from merchant_ops import tracing
 from merchant_ops.agent import ChatClient, run_agent
 
 # What each recovery action means. The keys are the only actions that can ever
@@ -153,7 +154,7 @@ def _code_summary(items: list[dict]) -> str:
 
 def triage_failed_payments(client: ChatClient, since_days: int = 30, limit: int = 10, *,
                            db_path=None, now: datetime | None = None,
-                           max_steps: int = 6) -> dict:
+                           max_steps: int = 6, tracer: tracing.Tracer | None = None) -> dict:
     """Ask the agent to triage failed payments, then validate everything it says.
 
     Returns {"status", "summary", "items", "issues", "run"}:
@@ -163,14 +164,32 @@ def triage_failed_payments(client: ChatClient, since_days: int = 30, limit: int 
     - items: one per failed order, facts from the tools, recovery from PLAYBOOK,
     - issues: every problem found in the model's output (invented order IDs,
       unknown or wrong recovery actions, omitted orders, bad JSON),
-    - run: steps, stop_reason, provider and tool-call count, for debugging.
+    - run: steps, stop_reason, provider, tool-call count and run_id (the
+      trace of this run, see tracing.py), for debugging.
+
+    `tracer` records the run as one `triage` trace with the agent's spans
+    inside it. The default records nothing to disk.
     """
+    with tracing.start_run("triage", tracer, since_days=since_days, limit=limit) as span:
+        out = _triage(client, since_days, limit, db_path=db_path, now=now,
+                      max_steps=max_steps)
+        span.set(status=out["status"], items=len(out["items"]),
+                 issues=[i["kind"] for i in out["issues"]])
+        if out["status"] == "error":
+            span.fail(out["issues"][0]["kind"])
+        return out
+
+
+def _triage(client: ChatClient, since_days: int, limit: int, *, db_path,
+            now: datetime | None, max_steps: int) -> dict:
+    """triage_failed_payments without the tracing wrapper."""
     question = (f"Triage failed payments from the last {since_days} days. "
                 f"Use since_days={since_days} and limit={limit}.")
     result = run_agent(question, client, system_prompt=TRIAGE_PROMPT, max_steps=max_steps,
                        db_path=db_path, now=now)
     run = {"steps": result["steps"], "stop_reason": result["stop_reason"],
-           "provider": result["provider"], "tool_calls": len(result["tool_calls"])}
+           "provider": result["provider"], "tool_calls": len(result["tool_calls"]),
+           "run_id": result["run_id"]}
 
     orders, fetched = _failed_orders_from_trace(result["tool_calls"])
     issues: list[dict] = []

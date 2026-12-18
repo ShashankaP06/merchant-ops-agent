@@ -30,6 +30,7 @@ def test_answer_with_no_tools(db):
     llm = FakeLLM(answer("Hello! Ask me about failed payments."))
     out = run("hi", llm, db)
 
+    assert len(out.pop("run_id")) == 32  # every run gets a trace id (see test_tracing.py)
     assert out == {"answer": "Hello! Ask me about failed payments.", "steps": 1,
                    "tool_calls": [], "provider": "fake", "stop_reason": "answered"}
     sent = llm.requests[0]
@@ -219,6 +220,7 @@ RAW_REASONS = "groq: HTTP 429 Too Many Requests; gemini: connection failed; olla
 def test_all_providers_down_returns_a_calm_answer(db, caplog):
     out = run("loss?", FakeLLM(AllProvidersFailed(RAW_REASONS)), db)
 
+    out.pop("run_id")
     assert out == {"answer": LLM_UNAVAILABLE_ANSWER, "steps": 1, "tool_calls": [],
                    "provider": None, "stop_reason": "llm_unavailable"}
     for leak in ("groq", "gemini", "ollama", "429"):

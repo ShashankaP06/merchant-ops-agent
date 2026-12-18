@@ -15,7 +15,7 @@
 | 1 | Messy "customer" DB · read-only MCP server · LLM provider fallback · CI | ✅ |
 | 2 | Tool-calling agent (failed-payment triage) | ✅ |
 | 3 | Human-in-the-loop approval for write actions | ✅ |
-| 4 | Golden-set evals gated in CI · tracing | ⏳ |
+| 4 | Golden-set evals gated in CI · tracing | ⏳ (tracing ✅) |
 | 5 | TypeScript ops console · demo video · case study | ⏳ |
 
 ## Architecture
@@ -159,6 +159,28 @@ Real-model answers are recorded once into `evals/cassettes/` and replayed offlin
 
 The first run found a bug: a window with no failed payments was reported to the merchant as "I couldn't complete the triage". See [docs/evals.md](docs/evals.md).
 
+## Tracing
+
+Every run gets a run ID and a tree of timed spans: the run, each model call (provider, model, tokens), each HTTP attempt (so retries and Groq → Gemini fallback are visible) and each tool call. Traces are appended to `data/traces.jsonl` (or `$TRACES_PATH`), one line per run, and proposals store the run ID that suggested them.
+
+```bash
+python -m merchant_ops.agent triage --since-days 30   # prints the run ID on stderr
+python -m merchant_ops.traces list                    # recent runs: duration, calls, tokens, provider
+python -m merchant_ops.traces show <run_id>           # the span tree (a unique prefix is enough)
+```
+
+```
+triage  2,431 ms  since_days=30  limit=10  status=ok  items=4
+└─ agent  2,430 ms  stop_reason=answered  steps=2  provider=groq
+   ├─ chat  1,102 ms  provider=groq  in_tokens=1210  out_tokens=38
+   │  ├─ http  12 ms  ERROR  provider=groq  attempt=1  http=429
+   │  └─ http  590 ms  provider=groq  attempt=2  http=200
+   ├─ tool  3 ms  tool=get_failed_payments  outcome=ok
+   └─ chat  1,320 ms  provider=groq  in_tokens=1650  out_tokens=410
+```
+
+Attributes are redacted like every other log (no emails, phones or keys), attribute names follow the OpenTelemetry GenAI conventions, and a trace that can't be written is logged and skipped: tracing never fails a run. The eval scorecard reports latency, model calls and tokens per case from the same spans.
+
 ## Design decisions
 
 - **Least privilege:** the DB is opened with `mode=ro`, so writes are impossible by construction, and a test proves it.
@@ -172,7 +194,7 @@ The first run found a bug: a window with no failed payments was reported to the 
 ```bash
 pip install -e ".[dev]"
 python -m merchant_ops.seed_db      # creates data/merchant.db
-pytest -v                           # 458 tests
+pytest -v                           # 481 tests
 python -m merchant_ops.evals        # golden-set scorecard, offline
 python -m merchant_ops.mcp_server   # MCP server over stdio
 ```

@@ -41,6 +41,9 @@ Run:  python -m merchant_ops.actions propose --since-days 30 --limit 10
       python -m merchant_ops.actions reject 4 --by asha --reason "customer already called"
       python -m merchant_ops.actions log
       python -m merchant_ops.actions send [--dry-run]     (see sending.py)
+
+Each proposal stores the `run_id` of the traced run that suggested it, so
+`python -m merchant_ops.traces show <run_id>` shows why it was proposed.
 """
 
 from __future__ import annotations
@@ -52,7 +55,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from merchant_ops import tools
+from merchant_ops import tools, tracing
 from merchant_ops.seed_db import resolve_db_path
 from merchant_ops.triage import PLAYBOOK, RECOVERY_ACTIONS
 
@@ -117,7 +120,8 @@ CREATE TABLE IF NOT EXISTS proposals (
     rationale      TEXT,               -- for the approver only, never sent
     triage_status  TEXT    NOT NULL,   -- source: ok | fallback (triage run) | tool (propose_recovery)
     status         TEXT    NOT NULL DEFAULT 'pending',
-    created_at     TEXT    NOT NULL
+    created_at     TEXT    NOT NULL,
+    run_id         TEXT                -- the traced run that suggested it (tracing.py), if any
 );
 
 -- One row per status change, including creation (from_status NULL).
@@ -212,6 +216,20 @@ def connect_store(store: str | Path | None = None) -> sqlite3.Connection:
 
 
 def _migrate(con: sqlite3.Connection) -> None:
+    """Upgrade a store created by an older version. Safe to run on every connect."""
+    _migrate_unique_index(con)
+    _migrate_run_id(con)
+
+
+def _migrate_run_id(con: sqlite3.Connection) -> None:
+    """Add `run_id` (ticket #21) to a store created before it. Old rows keep NULL."""
+    cols = {r[1] for r in con.execute("PRAGMA table_info(proposals)")}
+    if "run_id" not in cols:
+        with con:
+            con.execute("ALTER TABLE proposals ADD COLUMN run_id TEXT")
+
+
+def _migrate_unique_index(con: sqlite3.Connection) -> None:
     """Upgrade a store created before the partial unique index (ticket #14's table).
 
     That table had a table-level UNIQUE, which also blocked re-proposing an
@@ -277,12 +295,15 @@ def propose_from_triage(triage_result: dict, *, store: str | Path | None = None,
                                "problem": f"triage status {status!r}: nothing to propose"})
         return out
 
+    run_id = (triage_result.get("run") or {}).get("run_id")
     return _store_items(triage_result.get("items") or [], source=status, actor=TRIAGE_ACTOR,
-                        note=f"proposed from triage ({status})", store=store, now=now)
+                        note=f"proposed from triage ({status})", store=store, now=now,
+                        run_id=run_id)
 
 
 def _store_items(items: list, *, source: str, actor: str, note: str,
-                 store: str | Path | None, now: datetime | None) -> dict:
+                 store: str | Path | None, now: datetime | None,
+                 run_id: str | None = None) -> dict:
     """Validate and insert items as pending proposals, one transaction, idempotently."""
     out: dict[str, list] = {"created": [], "already_proposed": [], "skipped": []}
     created_at = (now or datetime.now()).isoformat(timespec="seconds")
@@ -297,12 +318,12 @@ def _store_items(items: list, *, source: str, actor: str, note: str,
             cur = con.execute(
                 """INSERT INTO proposals (order_id, customer_id, amount_inr, failure_reason,
                        failed_at, recovery, audience, message, rationale, triage_status,
-                       created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                       created_at, run_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT DO NOTHING""",
                 (item["order_id"], item.get("customer_id"), item.get("amount_inr"),
                  item["failure_reason"], item["last_attempt_at"], item["recovery"],
-                 audience, message, item.get("rationale"), source, created_at))
+                 audience, message, item.get("rationale"), source, created_at, run_id))
             if cur.rowcount == 1:
                 row = _get(con, cur.lastrowid)
                 _audit(con, row["id"], None, "pending", actor, created_at, note)
@@ -346,8 +367,10 @@ def propose_recovery(order_id: str, *, db_path=None, store: str | Path | None = 
             "amount_inr": order["amount_inr"], "failure_reason": reason,
             "last_attempt_at": last["attempted_at"],
             "recovery": PLAYBOOK.get(reason, "flag_for_human"), "rationale": TOOL_RATIONALE}
+    # If a traced agent run made this call, remember which one (None from MCP clients).
     out = _store_items([item], source=TOOL_SOURCE, actor=TOOL_ACTOR,
-                       note="proposed through the propose_recovery tool", store=store, now=now)
+                       note="proposed through the propose_recovery tool", store=store, now=now,
+                       run_id=tracing.current_run_id())
     if out["skipped"]:  # can't happen with playbook-built items; never pass it through silently
         raise NotProposable(f"Order {order['order_id']} could not be proposed: "
                             f"{out['skipped'][0]['problem']}.")
@@ -535,8 +558,15 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.WARNING, stream=sys.stderr,
                         format="%(levelname)s %(name)s: %(message)s")
 
-    triage = triage_failed_payments(LLMClient(), since_days=args.since_days, limit=args.limit)
-    result = propose_from_triage(triage)
+    # One trace for the whole command: the triage run, then storing its proposals.
+    tracer = tracing.Tracer()
+    with tracer.run("propose", since_days=args.since_days, limit=args.limit) as span:
+        triage = triage_failed_payments(LLMClient(), since_days=args.since_days,
+                                        limit=args.limit)
+        result = propose_from_triage(triage)
+        span.set(created=len(result["created"]),
+                 already_proposed=len(result["already_proposed"]),
+                 skipped=len(result["skipped"]))
     brief = ("order_id", "amount_inr", "recovery", "audience", "message", "status")
     print(json.dumps({
         "triage_status": triage["status"],
@@ -548,6 +578,8 @@ def main(argv: list[str] | None = None) -> int:
     print(f"{len(result['created'])} new proposal(s), "
           f"{len(result['already_proposed'])} already proposed. Nothing was sent.",
           file=sys.stderr)
+    print(f"Trace: python -m merchant_ops.traces show {triage['run']['run_id']} "
+          f"(file: {tracer.path})", file=sys.stderr)
     if triage["status"] == "error":
         return 2 if triage["run"]["stop_reason"] == "llm_unavailable" else 1
     return 0

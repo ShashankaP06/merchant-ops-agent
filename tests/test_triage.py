@@ -77,6 +77,7 @@ def test_valid_output_parses_with_facts_from_tools(db):
                      "failure_reason": "INSUFFICIENT_FUNDS",
                      "last_attempt_at": "2026-11-29T01:15:00",
                      "recovery": "send_reminder_later", "rationale": "Low balance."}
+    assert len(out["run"].pop("run_id")) == 32
     assert out["run"] == {"steps": 2, "stop_reason": "answered", "provider": "fake",
                           "tool_calls": 1}
     # The agent got the triage prompt and the exact window we asked for.

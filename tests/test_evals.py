@@ -44,7 +44,8 @@ def test_golden_case_passes(case):
 
 
 def test_report_is_deterministic():
-    assert runner.run_all(CASES) == runner.run_all(CASES)
+    # Latency is measured, so it is the one field allowed to differ.
+    assert runner.stable(runner.run_all(CASES)) == runner.stable(runner.run_all(CASES))
 
 
 def test_report_summary_counts_by_scorer():

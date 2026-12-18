@@ -79,7 +79,7 @@ def test_replay_reproduces_the_recorded_run_exactly(recorded):
 def test_replay_is_deterministic(recorded):
     directory, _ = recorded
     run = lambda: runner.run_all(REAL, client_for=runner.replay_client(directory), mode="replay")
-    assert run() == run()
+    assert runner.stable(run()) == runner.stable(run())
 
 
 def test_cassette_records_metadata_and_is_readable_json(recorded):

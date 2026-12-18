@@ -12,10 +12,12 @@ OpenAI-style response: `LLMClient` in production, a scripted fake in tests.
 
 from __future__ import annotations
 
+import json
 import logging
 from datetime import datetime
 from typing import Any, Protocol
 
+from merchant_ops import tracing
 from merchant_ops.agent_tools import AGENT_TOOL_SCHEMAS, AGENT_TOOLS, redact, run_tool
 from merchant_ops.providers import AllProvidersFailed
 
@@ -65,27 +67,47 @@ def _message(response: dict) -> dict:
 
 
 def run_agent(question: str, client: ChatClient, system_prompt: str = SYSTEM_PROMPT,
-              max_steps: int = 8, *, db_path=None, now: datetime | None = None) -> dict:
+              max_steps: int = 8, *, db_path=None, now: datetime | None = None,
+              tracer: tracing.Tracer | None = None) -> dict:
     """Answer `question`, letting the model call tools for at most `max_steps` model calls.
 
-    Returns {"answer", "steps", "tool_calls", "provider", "stop_reason"}:
+    Returns {"answer", "steps", "tool_calls", "provider", "stop_reason", "run_id"}:
     - steps: how many times the model was called,
     - tool_calls: a trace of {"step", "id", "name", "arguments", "result"} per call,
       with emails and phone numbers masked (safe to log),
     - stop_reason: "answered", "empty_answer" (blank or malformed reply, so the
       answer is a fallback message), "step_limit" or "llm_unavailable" (every
       LLM provider failed: the raw reasons are logged, never returned, and the
-      answer is a calm fallback message).
+      answer is a calm fallback message),
+    - run_id: the trace this run was recorded in (see tracing.py).
 
     The model gets at most `max_steps` rounds with tools. If it is still asking
     for tools after that, it gets one final call told to answer with what it has,
     so there are at most `max_steps + 1` model calls and never an endless loop.
 
     `db_path` and `now` go straight to `run_tool`; the model never sees or sets them.
+
+    `tracer` writes the run's spans (an `agent` span, a `chat` span per model
+    call, a `tool` span per tool call). The default records them but writes
+    nothing; inside a triage run they join that run's trace instead.
     """
     if max_steps < 1:
         raise ValueError("max_steps must be at least 1")
 
+    with tracing.start_run(tracing.AGENT, tracer, **{
+            tracing.OPERATION: "invoke_agent", "question": question,
+            "max_steps": max_steps}) as span:
+        result = _run(question, client, system_prompt, max_steps, db_path=db_path, now=now)
+        span.set(stop_reason=result["stop_reason"], steps=result["steps"],
+                 **{tracing.PROVIDER: result["provider"]})
+        if result["stop_reason"] == "llm_unavailable":
+            span.fail("llm_unavailable")
+        return {**result, "run_id": tracing.current_run_id()}
+
+
+def _run(question: str, client: ChatClient, system_prompt: str, max_steps: int, *,
+         db_path, now: datetime | None) -> dict:
+    """run_agent without the tracing wrapper."""
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": question},
@@ -97,7 +119,10 @@ def run_agent(question: str, client: ChatClient, system_prompt: str = SYSTEM_PRO
     def chat() -> dict:
         nonlocal model_calls, provider
         model_calls += 1
-        response = client.chat(messages, tools=AGENT_TOOL_SCHEMAS)
+        with tracing.span(tracing.CHAT, **{tracing.OPERATION: "chat",
+                                           "step": model_calls}) as span:
+            response = client.chat(messages, tools=AGENT_TOOL_SCHEMAS)
+            span.set(**tracing.response_attributes(response))
         provider = response.get("_provider", provider)
         return response
 
@@ -138,8 +163,16 @@ def _loop(messages: list[dict[str, Any]], trace: list[dict], chat, max_steps: in
             fn = call.get("function") or {}
             name = fn.get("name", "")
             arguments = fn.get("arguments")
-            result = run_tool(name, arguments, db_path=db_path, now=now,
-                              allowed=AGENT_TOOLS)
+            with tracing.span(tracing.TOOL, **{
+                    tracing.OPERATION: "execute_tool", tracing.TOOL_NAME: name,
+                    tracing.TOOL_CALL_ID: call.get("id"), "step": step,
+                    "arguments": arguments}) as span:
+                result = run_tool(name, arguments, db_path=db_path, now=now,
+                                  allowed=AGENT_TOOLS)
+                outcome = _tool_outcome(result)
+                span.set(outcome=outcome, result_chars=len(result))
+                if outcome == "system_error":
+                    span.fail("tool_system_error")
             messages.append({"role": "tool", "tool_call_id": call.get("id"),
                              "content": result})
             # Traces get logged and stored, so scrub them too (see docs/privacy.md).
@@ -158,10 +191,20 @@ def _loop(messages: list[dict[str, Any]], trace: list[dict], chat, max_steps: in
             "tool_calls": trace, "provider": provider, "stop_reason": "step_limit"}
 
 
+def _tool_outcome(result: str) -> str:
+    """ok, user_error (the model can fix it) or system_error (we must), from run_tool's JSON."""
+    try:
+        data = json.loads(result)
+    except ValueError:
+        return "ok"
+    if isinstance(data, dict) and "error" in data:
+        return "system_error" if data.get("kind") == "system" else "user_error"
+    return "ok"
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI: `python -m merchant_ops.agent triage --since-days 30` (real providers from .env)."""
     import argparse
-    import json
     import sys
 
     from merchant_ops.providers import LLMClient
@@ -184,9 +227,12 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.WARNING, stream=sys.stderr,
                         format="%(levelname)s %(name)s: %(message)s")
 
+    tracer = tracing.Tracer()
     result = triage_failed_payments(LLMClient(), since_days=args.since_days,
-                                    limit=args.limit)
+                                    limit=args.limit, tracer=tracer)
     print(json.dumps(result, indent=2, ensure_ascii=False))
+    print(f"Trace: python -m merchant_ops.traces show {result['run']['run_id']} "
+          f"(file: {tracer.path})", file=sys.stderr)
     if result["status"] == "error":
         return 2 if result["run"]["stop_reason"] == "llm_unavailable" else 1
     return 0
