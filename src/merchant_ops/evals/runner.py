@@ -6,6 +6,7 @@
     python -m merchant_ops.evals --live              # real providers, saves nothing (needs keys)
     python -m merchant_ops.evals --case triage-7d    # one case (repeatable)
     python -m merchant_ops.evals --json              # print the JSON report instead
+    python -m merchant_ops.evals --check             # CI gate: thresholds + baseline diff (gate.py)
 
 Modes: a case runs in every mode unless it lists `"modes"`. Cases whose point
 is a scripted mistake or outage (an invented ID, prose instead of JSON, a
@@ -22,6 +23,9 @@ runs; compare reports with `stable(report)` to ignore it.
 
 Exit code: 0 if every case passed, 1 if any case failed a check, 2 if any
 case could not run at all (a harness or script bug, not a wrong answer).
+With --check the limits in evals/thresholds.json decide instead: 0 the gate
+holds, 1 a limit is broken (including a crashed case or stale cassette),
+2 the golden set or thresholds file is broken.
 """
 
 from __future__ import annotations
@@ -40,7 +44,7 @@ from typing import Callable
 
 from merchant_ops import tracing
 from merchant_ops.agent import ChatClient, run_agent
-from merchant_ops.evals import cassettes
+from merchant_ops.evals import cassettes, gate
 from merchant_ops.evals.scorers import SCORERS, Scorer, score
 from merchant_ops.evals.scripted import ScriptedModel
 from merchant_ops.seed_db import seed
@@ -310,7 +314,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", action="store_true", help="print the JSON report")
     parser.add_argument("--verbose", action="store_true",
                         help="show the agent's own log output (scripted outages log errors)")
+    gating = parser.add_argument_group("CI gate")
+    gating.add_argument("--check", action="store_true",
+                        help="exit 1 if a limit in the thresholds file is broken, and diff "
+                             "against the baseline")
+    gating.add_argument("--thresholds", default=str(gate.THRESHOLDS), help="thresholds file")
+    gating.add_argument("--baseline", metavar="FILE",
+                        help="baseline report (default: evals/baselines/<mode>.json)")
+    gating.add_argument("--update-baseline", action="store_true",
+                        help="implies --check; if the gate passes, save this run as the new "
+                             "baseline (commit it to raise the bar)")
+    gating.add_argument("--summary", metavar="FILE",
+                        help="append a Markdown scorecard to FILE (CI: $GITHUB_STEP_SUMMARY)")
     args = parser.parse_args(argv)
+    args.check = args.check or args.update_baseline
 
     if not args.verbose:
         # Outage cases make the agent log tracebacks on purpose; they'd bury the scorecard.
@@ -327,6 +344,16 @@ def main(argv: list[str] | None = None) -> int:
             print(f"error: no case with id {', '.join(unknown)}", file=sys.stderr)
             return 2
         cases = [c for c in cases if c["id"] in args.case]
+    if args.update_baseline and args.case:
+        print("error: --update-baseline needs the whole golden set, not --case", file=sys.stderr)
+        return 2
+    thresholds = None
+    if args.check:
+        try:
+            thresholds = gate.load_thresholds(args.thresholds)
+        except gate.ThresholdsError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
 
     if args.mode in ("record", "live"):
         if not configured_providers(args.provider):
@@ -368,5 +395,37 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Report: {out}")
         if args.mode == "record":
             print(f"Saved {len(saved)} cassette(s) to {args.cassettes}")
+    if args.check:
+        return run_gate(report, thresholds, args)
     s = report["summary"]
     return 2 if s["errors"] else 1 if s["failed"] else 0
+
+
+def run_gate(report: dict, thresholds: dict, args) -> int:
+    """Apply the thresholds, diff against the baseline, write the summary. 0 holds, 1 broken."""
+    problems = gate.check(report, thresholds)
+    path = Path(args.baseline) if args.baseline else gate.baseline_path(report["mode"])
+    baseline = gate.load_baseline(path)
+    d = gate.diff(stable(report), stable(baseline)) if baseline else None
+    shown = _display(path)
+    print(gate.render_text(report, thresholds, problems, d, shown),
+          file=sys.stderr if args.json else sys.stdout)
+    if args.summary:
+        with open(args.summary, "a", encoding="utf-8") as f:
+            f.write(gate.render_markdown(report, thresholds, problems, d, shown))
+    if args.update_baseline:
+        if problems:
+            print(f"Baseline not updated: the gate failed. {shown} is unchanged.", file=sys.stderr)
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(stable(report), indent=2, ensure_ascii=False) + "\n",
+                            encoding="utf-8")
+            print(f"Baseline updated: {shown}. Commit it to make this the new bar.")
+    return 1 if problems else 0
+
+
+def _display(path: Path) -> str:
+    try:
+        return str(path.resolve().relative_to(REPO))
+    except ValueError:
+        return str(path)

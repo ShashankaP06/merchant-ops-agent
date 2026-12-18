@@ -15,7 +15,7 @@
 | 1 | Messy "customer" DB · read-only MCP server · LLM provider fallback · CI | ✅ |
 | 2 | Tool-calling agent (failed-payment triage) | ✅ |
 | 3 | Human-in-the-loop approval for write actions | ✅ |
-| 4 | Golden-set evals gated in CI · tracing | ⏳ (tracing ✅) |
+| 4 | Golden-set evals gated in CI · tracing | ✅ |
 | 5 | TypeScript ops console · demo video · case study | ⏳ |
 
 ## Architecture
@@ -153,7 +153,10 @@ python -m merchant_ops.evals                 # scorecard + data/evals/report.jso
 python -m merchant_ops.evals --case ask-total-30d
 python -m merchant_ops.evals --record --provider groq    # save real answers (needs keys)
 python -m merchant_ops.evals --replay                    # score them again, offline
+python -m merchant_ops.evals --check                     # the CI gate: thresholds + baseline diff
 ```
+
+Every PR runs the evals offline in their own `evals` CI job. Hard rules (no invented order IDs, no leaked contact details) must pass on every case; quality scores only need to stay above the minimum rates in `evals/thresholds.json`. The job compares the run with a committed baseline, lists the cases that got better or worse, and shows the scorecard on the PR's checks page.
 
 Real-model answers are recorded once into `evals/cassettes/` and replayed offline, so CI can measure the real model without keys. A replay refuses any request that differs from the recording (an edited prompt or tool schema), and a cassette holding a key, an email or a phone number is refused.
 
