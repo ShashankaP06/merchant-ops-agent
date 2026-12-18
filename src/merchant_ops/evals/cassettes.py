@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Any
 
 from merchant_ops.agent import ChatClient
-from merchant_ops.agent_tools import redact
+from merchant_ops.agent_tools import SECRET_PATTERNS, redact
 
 REPO = Path(__file__).resolve().parents[3]
 CASSETTES = REPO / "evals" / "cassettes"
@@ -70,12 +70,7 @@ def request_hash(messages: list[dict], tools: list[dict] | None) -> str:
 
 # ---- safety ----
 
-_SECRET_PATTERNS = [
-    re.compile(r"gsk_[A-Za-z0-9]{20,}"),          # Groq
-    re.compile(r"AIza[0-9A-Za-z_\-]{30,}"),       # Google / Gemini
-    re.compile(r"sk-[A-Za-z0-9_\-]{20,}"),        # OpenAI-style
-    re.compile(r"Bearer\s+[A-Za-z0-9._\-]{10,}"),
-]
+_SECRET_PATTERNS = SECRET_PATTERNS  # shared with traces (agent_tools)
 _KEY_ENV_VARS = ("GROQ_API_KEY", "GEMINI_API_KEY")
 
 

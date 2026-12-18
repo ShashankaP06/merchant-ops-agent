@@ -283,6 +283,25 @@ _EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 _PHONE_RE = re.compile(r"(?<![\w+])(?:(?:\+|00)?91[ -]?|0)?[6-9]\d{4}[ -]?\d{5}(?!\w)")
 
 
+# API keys and bearer tokens. Never sent to tools or the model, but an error
+# message or a log line can still carry one; traces and cassettes mask them.
+SECRET_PATTERNS = (
+    re.compile(r"gsk_[A-Za-z0-9]{20,}"),          # Groq
+    re.compile(r"AIza[0-9A-Za-z_\-]{30,}"),       # Google / Gemini
+    re.compile(r"sk-[A-Za-z0-9_\-]{20,}"),        # OpenAI-style
+    re.compile(r"Bearer\s+[A-Za-z0-9._\-]{10,}"),
+)
+
+
+def redact_secrets(text: Any) -> Any:
+    """Mask anything that looks like an API key or bearer token (non-strings pass through)."""
+    if not isinstance(text, str):
+        return text
+    for pattern in SECRET_PATTERNS:
+        text = pattern.sub("[secret]", text)
+    return text
+
+
 def redact(text: Any) -> Any:
     """Mask anything that looks like an email or phone in a string (non-strings pass through).
 

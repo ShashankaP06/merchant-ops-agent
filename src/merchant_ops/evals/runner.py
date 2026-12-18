@@ -15,6 +15,11 @@ Every run seeds its own throwaway merchant DB with a fixed clock (`FIXED_NOW`),
 so the right answers never move: CI seeds `data/merchant.db` with today's
 date, which would shift every time window.
 
+Each case also reports `metrics` from its trace (tracing.py): latency, model
+calls, tool calls and tokens (tokens are 0 for the scripted model, which
+reports no usage). Latency is the one field that changes between identical
+runs; compare reports with `stable(report)` to ignore it.
+
 Exit code: 0 if every case passed, 1 if any case failed a check, 2 if any
 case could not run at all (a harness or script bug, not a wrong answer).
 """
@@ -33,6 +38,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
+from merchant_ops import tracing
 from merchant_ops.agent import ChatClient, run_agent
 from merchant_ops.evals import cassettes
 from merchant_ops.evals.scorers import SCORERS, Scorer, score
@@ -107,20 +113,42 @@ def tool_calls_from(messages: list[dict]) -> list[dict]:
 
 
 def observe(case: dict, client: ChatClient, *, db_path, now: datetime) -> dict:
-    """Run one case and return everything the scorers may look at."""
+    """Run one case and return everything the scorers may look at, plus its metrics."""
     tap = Tap(client)
+    tracer = tracing.MemoryTracer()
     inp = case["input"]
     if case["kind"] == "triage":
         output = triage_failed_payments(tap, since_days=inp.get("since_days", 30),
-                                        limit=inp.get("limit", 10), db_path=db_path, now=now)
+                                        limit=inp.get("limit", 10), db_path=db_path, now=now,
+                                        tracer=tracer)
         answer = output["summary"]
     else:
         output = run_agent(inp["question"], tap, max_steps=inp.get("max_steps", 8),
-                           db_path=db_path, now=now)
+                           db_path=db_path, now=now, tracer=tracer)
         answer = output["answer"]
     return {"kind": case["kind"], "output": output, "answer": answer,
             "tool_calls": tool_calls_from(tap.last_messages),
-            "model_saw": [m.get("content") for m in tap.last_messages if m.get("role") == "tool"]}
+            "model_saw": [m.get("content") for m in tap.last_messages if m.get("role") == "tool"],
+            "metrics": metrics(tracer.records[-1] if tracer.records else None)}
+
+
+METRICS = ("latency_ms", "model_calls", "tool_calls", "input_tokens", "output_tokens")
+
+
+def metrics(trace: dict | None) -> dict:
+    """Latency, model calls, tool calls and tokens for one case, from its trace."""
+    if trace is None:  # tracing failed: the case still counts, its metrics are zero
+        return dict.fromkeys(METRICS, 0)
+    return {"latency_ms": round(trace["duration_ms"] or 0, 1), **trace["totals"]}
+
+
+def stable(report: dict) -> dict:
+    """The report without latency, the only field that differs between identical runs."""
+    out = copy.deepcopy(report)
+    out["summary"].get("metrics", {}).pop("latency_ms", None)
+    for case in out["cases"]:
+        case.get("metrics", {}).pop("latency_ms", None)
+    return out
 
 
 def runs_in(case: dict, mode: str) -> bool:
@@ -179,7 +207,7 @@ def run_case(case: dict, client: ChatClient, *, db_path, now: datetime,
     scores = score(obs, case, scorers)
     return {"id": case["id"], "kind": case["kind"],
             "result": "pass" if all(s["passed"] for s in scores) else "fail",
-            "scores": scores, "answer": obs["answer"]}
+            "scores": scores, "answer": obs["answer"], "metrics": obs["metrics"]}
 
 
 def run_all(cases: list[dict], *, client_for: Callable[[dict], ChatClient] = scripted_client,
@@ -213,10 +241,12 @@ def run_all(cases: list[dict], *, client_for: Callable[[dict], ChatClient] = scr
             row["total"] += 1
             row["passed"] += s["passed"]
     counts = Counter(r["result"] for r in results)
+    totals = {k: sum(r.get("metrics", {}).get(k, 0) for r in results) for k in METRICS}
+    totals["latency_ms"] = round(totals["latency_ms"], 1)
     return {"mode": mode, "now": now.isoformat(),
             "summary": {"cases": len(results), "passed": counts["pass"],
                         "failed": counts["fail"], "errors": counts["error"],
-                        "skipped": skipped,
+                        "skipped": skipped, "metrics": totals,
                         "by_scorer": {s.__name__: by_scorer[s.__name__]
                                       for s in SCORERS if s.__name__ in by_scorer}},
             "cases": results}
@@ -232,8 +262,11 @@ def render(report: dict) -> str:
     width = max([len(r["id"]) for r in report["cases"]] + [4])
     for r in report["cases"]:
         mark = {"pass": "PASS", "fail": "FAIL", "error": "ERROR"}[r["result"]]
+        m = r.get("metrics")
+        cost = (f"  {m['latency_ms']:7.1f} ms  {m['model_calls']} model / {m['tool_calls']} tool "
+                f"calls  tokens {m['input_tokens']}/{m['output_tokens']}") if m else ""
         lines.append(f"  {mark:5}  {r['id']:{width}}  "
-                     f"{sum(x['passed'] for x in r['scores'])}/{len(r['scores'])} checks")
+                     f"{sum(x['passed'] for x in r['scores'])}/{len(r['scores'])} checks{cost}")
         for x in r["scores"]:
             if not x["passed"]:
                 lines.append(f"         {'':{width}}  - {x['name']}: {x['detail']}")
@@ -243,6 +276,11 @@ def render(report: dict) -> str:
     for name, row in s["by_scorer"].items():
         pct = 100 * row["passed"] / row["total"]
         lines.append(f"  {name:18} {row['passed']:3}/{row['total']:<3} {pct:5.1f}%")
+    if s.get("metrics"):
+        m = s["metrics"]
+        lines += ["", f"Cost: {m['model_calls']} model calls, {m['tool_calls']} tool calls, "
+                      f"tokens in/out {m['input_tokens']}/{m['output_tokens']}, "
+                      f"{m['latency_ms']:.0f} ms in total"]
     lines += ["", f"{s['passed']} passed, {s['failed']} failed, {s['errors']} errors"]
     return "\n".join(lines)
 

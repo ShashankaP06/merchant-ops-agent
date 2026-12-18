@@ -17,6 +17,8 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
+from merchant_ops import tracing
+
 # Rate limits and transient server errors are worth retrying. Anything else
 # (401 bad key, 403 forbidden, 400 bad request, connection refused) will not
 # fix itself, so we move on to the next provider immediately.
@@ -94,10 +96,14 @@ class LLMClient:
              temperature: float = 0.0) -> dict:
         """Send a chat request, falling back across providers. Adds `_provider`."""
         reasons: list[str] = []
+        skipped: list[str] = []
         for p in self.providers:
             if not p.available:
                 reasons.append(f"{p.name}: skipped (no API key)")
                 self.log.append({"provider": p.name, "event": "skipped"})
+                skipped.append(p.name)
+                # Shown on the enclosing `chat` span (a no-op outside a traced run).
+                tracing.current_span().set(skipped_providers=skipped)
                 continue
 
             url = f"{p.base_url.rstrip('/')}/chat/completions"
@@ -108,7 +114,14 @@ class LLMClient:
                 body["tools"] = tools
 
             for attempt in range(self.max_retries + 1):
-                status, data = self.transport(url, headers, body, self.timeout_s)
+                # One span per HTTP attempt, so retries and fallbacks show in the trace.
+                with tracing.span(tracing.HTTP, **{tracing.PROVIDER: p.name,
+                                                   tracing.REQUEST_MODEL: p.model,
+                                                   "attempt": attempt + 1}) as span:
+                    status, data = self.transport(url, headers, body, self.timeout_s)
+                    span.set(**{tracing.HTTP_STATUS: status})
+                    if not 200 <= status < 300:
+                        span.fail(f"http_{status}" if status else "connection_failed")
                 self.log.append({"provider": p.name, "attempt": attempt + 1, "status": status})
                 if 200 <= status < 300:
                     return {**data, "_provider": p.name}

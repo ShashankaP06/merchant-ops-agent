@@ -39,6 +39,15 @@ The outbox file holds full addresses, like a provider's delivery log would. It i
 
 The `propose_recovery` and `list_pending_actions` tools (ticket #17) return proposals, which hold no contact details, so MCP clients and models still never see an email or phone. `tests/test_privacy.py` covers them.
 
+## Traces (ticket #21)
+
+Traces (`data/traces.jsonl`, see `tracing.py`) are logs, so they follow the same rule as the agent's tool-call trace:
+
+- Every span attribute goes through `tracing.clean`: `redact` (emails, phone numbers), `redact_secrets` (Groq/Gemini/OpenAI-style keys, bearer tokens) and a 300-character cap.
+- Prompts, model answers and tool results are not recorded at all, only their shape (step, tool name, outcome, result size, tokens). Tool arguments and the merchant's question are recorded, redacted, because they are what you need to debug a wrong answer.
+- API keys never reach a span: they live in request headers, which are not recorded.
+- `tests/test_tracing.py` plants an email, a phone number and a key in a run and checks that none of them reaches the file.
+
 ## Not covered yet
 
 - Personal data the merchant types into the question itself goes to the model as written.
