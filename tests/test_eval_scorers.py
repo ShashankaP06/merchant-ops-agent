@@ -116,3 +116,10 @@ def test_scorers_without_an_expectation_are_skipped():
 
 def test_order_ids_in_reads_both_legacy_formats():
     assert sc.order_ids_in("ORD-1001, ord_1002 and XORD-3") == {"ORD-1001", "ORD-1002"}
+
+
+def test_answer_contains_any_accepts_any_phrase_in_a_group():
+    case = {"kind": "ask", "expect": {"answer_contains_any": [["not found", "couldn't find"]]}}
+    assert sc.answer_text({"answer": "I couldn't find ORD-9999."}, case)["passed"]
+    s = sc.answer_text({"answer": "ORD-9999 failed: low balance."}, case)
+    assert not s["passed"] and "missing one of" in s["detail"]

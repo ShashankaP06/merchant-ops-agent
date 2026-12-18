@@ -148,10 +148,14 @@ def issues(obs: dict, case: dict) -> Score | None:
 def answer_text(obs: dict, case: dict) -> Score | None:
     """Facts that must (or must not) appear in the merchant-facing text, case-insensitive."""
     expect = case.get("expect", {})
-    if "answer_contains" not in expect and "answer_excludes" not in expect:
+    keys = ("answer_contains", "answer_contains_any", "answer_excludes")
+    if not any(k in expect for k in keys):
         return None
     text = (obs.get("answer") or "").lower()
     problems = [f"missing {s!r}" for s in expect.get("answer_contains", []) if s.lower() not in text]
+    # Real models word things differently: each group passes if any phrase appears.
+    problems += [f"missing one of {group!r}" for group in expect.get("answer_contains_any", [])
+                 if not any(s.lower() in text for s in group)]
     problems += [f"contains {s!r}" for s in expect.get("answer_excludes", []) if s.lower() in text]
     return _score("answer_text", not problems, "; ".join(problems))
 
