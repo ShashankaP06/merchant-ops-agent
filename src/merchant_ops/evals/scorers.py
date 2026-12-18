@@ -16,11 +16,11 @@ every run, but it must never change which orders failed or invent one.
 from __future__ import annotations
 
 import json
-import re
 from collections import Counter
-from typing import Any, Callable, TypedDict
+from typing import Callable, TypedDict
 
 from merchant_ops.agent_tools import redact
+from merchant_ops.grounding import ORDER_ID_RE, order_ids_in  # noqa: F401 (re-exported)
 
 
 class Score(TypedDict):
@@ -31,19 +31,8 @@ class Score(TypedDict):
 
 Scorer = Callable[[dict, dict], "Score | None"]
 
-# Both legacy formats: 'ORD-1001' and 'ord_1001'.
-ORDER_ID_RE = re.compile(r"\b(?:ORD-|ord_)(\d+)\b")
-
-
 def _score(name: str, passed: bool, detail: str = "") -> Score:
     return {"name": name, "passed": bool(passed), "detail": detail if not passed else ""}
-
-
-def order_ids_in(text: Any) -> set[str]:
-    """Every order ID mentioned in a piece of text (or JSON-able value), canonical form."""
-    if not isinstance(text, str):
-        text = json.dumps(text, ensure_ascii=False, default=str)
-    return {f"ORD-{n}" for n in ORDER_ID_RE.findall(text)}
 
 
 def _items(obs: dict) -> list[dict]:

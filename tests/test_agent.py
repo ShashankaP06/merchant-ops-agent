@@ -6,7 +6,7 @@ from datetime import datetime
 import pytest
 
 from merchant_ops.agent import (EMPTY_ANSWER, LLM_UNAVAILABLE_ANSWER, STEP_LIMIT_ANSWER,
-                                 SYSTEM_PROMPT, WRAP_UP_PROMPT, run_agent)
+                                 SYSTEM_PROMPT, UNGROUNDED_ANSWER, WRAP_UP_PROMPT, run_agent)
 from merchant_ops.agent_tools import AGENT_TOOL_SCHEMAS, SYSTEM_ERROR_MESSAGE
 from merchant_ops.providers import AllProvidersFailed
 from merchant_ops.seed_db import seed
@@ -32,7 +32,8 @@ def test_answer_with_no_tools(db):
 
     assert len(out.pop("run_id")) == 32  # every run gets a trace id (see test_tracing.py)
     assert out == {"answer": "Hello! Ask me about failed payments.", "steps": 1,
-                   "tool_calls": [], "provider": "fake", "stop_reason": "answered"}
+                   "tool_calls": [], "provider": "fake", "stop_reason": "answered",
+                   "ungrounded_ids": []}
     sent = llm.requests[0]
     assert sent["messages"] == [{"role": "system", "content": SYSTEM_PROMPT},
                                 {"role": "user", "content": "hi"}]
@@ -222,7 +223,7 @@ def test_all_providers_down_returns_a_calm_answer(db, caplog):
 
     out.pop("run_id")
     assert out == {"answer": LLM_UNAVAILABLE_ANSWER, "steps": 1, "tool_calls": [],
-                   "provider": None, "stop_reason": "llm_unavailable"}
+                   "provider": None, "stop_reason": "llm_unavailable", "ungrounded_ids": []}
     for leak in ("groq", "gemini", "ollama", "429"):
         assert leak not in json.dumps(out)
     assert RAW_REASONS in caplog.text  # the developer still gets every reason
@@ -267,3 +268,41 @@ def test_missing_db_never_reaches_the_model_or_the_answer(tmp_path):
     for leak in ("seed_db", "MERCHANT_DB", str(tmp_path), "unable to open"):
         assert leak not in sent and leak not in out["answer"]
     assert SYSTEM_ERROR_MESSAGE in out["answer"]
+
+
+# ---- grounding: order IDs in answers (ticket #22, GitHub #43) ----
+
+def test_answer_naming_an_order_no_tool_returned_is_not_shown(db, caplog):
+    llm = FakeLLM(calls(tool_call("c1", "summarize_failures", {"since_days": 30})),
+                  answer("Most of the loss is ORD-1999, ₹52,000."))
+    out = run("How much did we lose?", llm, db)
+
+    assert out["answer"] == UNGROUNDED_ANSWER
+    assert out["stop_reason"] == "ungrounded"
+    assert out["ungrounded_ids"] == ["ORD-1999"]
+    assert "ORD-1999" in caplog.text  # the developer can see what was hidden
+
+
+@pytest.mark.parametrize("question, text", [
+    ("Why did ord_1120 fail?", "ORD-1120 failed: insufficient funds."),  # other spelling
+    ("Why did ORD-9999 fail?", "I couldn't find order ORD-9999."),       # from the question
+])
+def test_order_ids_from_the_question_or_tools_are_fine(db, question, text):
+    llm = FakeLLM(calls(tool_call("c1", "get_order", {"order_id": question.split()[2]})),
+                  answer(text))
+    out = run(question, llm, db)
+    assert (out["answer"], out["stop_reason"], out["ungrounded_ids"]) == (text, "answered", [])
+
+
+def test_amounts_in_free_answers_are_not_checked(db):
+    # A computed figure (two reasons added up) is not a value any tool returned,
+    # and is still a correct answer: run_agent only checks order IDs.
+    llm = FakeLLM(calls(tool_call("c1", "summarize_failures", {"since_days": 30})),
+                  answer("Together those two reasons cost ₹1,234.56."))
+    assert run("loss?", llm, db)["stop_reason"] == "answered"
+
+
+def test_triage_turns_the_order_id_check_off(db):
+    llm = FakeLLM(answer("ORD-1999"))
+    out = run("q", llm, db, check_order_ids=False)
+    assert (out["answer"], out["stop_reason"]) == ("ORD-1999", "answered")

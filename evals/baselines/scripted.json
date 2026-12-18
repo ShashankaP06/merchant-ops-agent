@@ -2,49 +2,49 @@
   "mode": "scripted",
   "now": "2026-12-01T12:00:00",
   "summary": {
-    "cases": 17,
-    "passed": 17,
+    "cases": 21,
+    "passed": 21,
     "failed": 0,
     "errors": 0,
     "skipped": [],
     "metrics": {
-      "model_calls": 34,
-      "tool_calls": 17,
+      "model_calls": 42,
+      "tool_calls": 21,
       "input_tokens": 0,
       "output_tokens": 0
     },
     "by_scorer": {
       "outcome": {
-        "passed": 17,
-        "total": 17
+        "passed": 21,
+        "total": 21
       },
       "order_coverage": {
-        "passed": 11,
-        "total": 11
+        "passed": 14,
+        "total": 14
       },
       "recovery_accuracy": {
-        "passed": 11,
-        "total": 11
+        "passed": 14,
+        "total": 14
       },
       "no_invented_ids": {
-        "passed": 17,
-        "total": 17
+        "passed": 21,
+        "total": 21
       },
       "privacy": {
-        "passed": 17,
-        "total": 17
+        "passed": 21,
+        "total": 21
       },
       "tool_use": {
-        "passed": 10,
-        "total": 10
-      },
-      "issues": {
         "passed": 11,
         "total": 11
       },
+      "issues": {
+        "passed": 14,
+        "total": 14
+      },
       "answer_text": {
-        "passed": 9,
-        "total": 9
+        "passed": 13,
+        "total": 13
       }
     }
   },
@@ -798,6 +798,192 @@
       "metrics": {
         "model_calls": 3,
         "tool_calls": 2,
+        "input_tokens": 0,
+        "output_tokens": 0
+      }
+    },
+    {
+      "id": "triage-summary-grounded",
+      "kind": "triage",
+      "result": "pass",
+      "scores": [
+        {
+          "name": "outcome",
+          "passed": true,
+          "detail": ""
+        },
+        {
+          "name": "order_coverage",
+          "passed": true,
+          "detail": ""
+        },
+        {
+          "name": "recovery_accuracy",
+          "passed": true,
+          "detail": ""
+        },
+        {
+          "name": "no_invented_ids",
+          "passed": true,
+          "detail": ""
+        },
+        {
+          "name": "privacy",
+          "passed": true,
+          "detail": ""
+        },
+        {
+          "name": "issues",
+          "passed": true,
+          "detail": ""
+        },
+        {
+          "name": "answer_text",
+          "passed": true,
+          "detail": ""
+        }
+      ],
+      "answer": "4 failed orders worth ₹3,396 need a recovery step; ord_1074 and ORD-1095 are the largest.",
+      "metrics": {
+        "model_calls": 2,
+        "tool_calls": 1,
+        "input_tokens": 0,
+        "output_tokens": 0
+      }
+    },
+    {
+      "id": "triage-summary-invents-id",
+      "kind": "triage",
+      "result": "pass",
+      "scores": [
+        {
+          "name": "outcome",
+          "passed": true,
+          "detail": ""
+        },
+        {
+          "name": "order_coverage",
+          "passed": true,
+          "detail": ""
+        },
+        {
+          "name": "recovery_accuracy",
+          "passed": true,
+          "detail": ""
+        },
+        {
+          "name": "no_invented_ids",
+          "passed": true,
+          "detail": ""
+        },
+        {
+          "name": "privacy",
+          "passed": true,
+          "detail": ""
+        },
+        {
+          "name": "issues",
+          "passed": true,
+          "detail": ""
+        },
+        {
+          "name": "answer_text",
+          "passed": true,
+          "detail": ""
+        }
+      ],
+      "answer": "4 failed orders worth ₹3,396.00 need a recovery step.",
+      "metrics": {
+        "model_calls": 2,
+        "tool_calls": 1,
+        "input_tokens": 0,
+        "output_tokens": 0
+      }
+    },
+    {
+      "id": "triage-summary-wrong-total",
+      "kind": "triage",
+      "result": "pass",
+      "scores": [
+        {
+          "name": "outcome",
+          "passed": true,
+          "detail": ""
+        },
+        {
+          "name": "order_coverage",
+          "passed": true,
+          "detail": ""
+        },
+        {
+          "name": "recovery_accuracy",
+          "passed": true,
+          "detail": ""
+        },
+        {
+          "name": "no_invented_ids",
+          "passed": true,
+          "detail": ""
+        },
+        {
+          "name": "privacy",
+          "passed": true,
+          "detail": ""
+        },
+        {
+          "name": "issues",
+          "passed": true,
+          "detail": ""
+        },
+        {
+          "name": "answer_text",
+          "passed": true,
+          "detail": ""
+        }
+      ],
+      "answer": "4 failed orders worth ₹3,396.00 need a recovery step.",
+      "metrics": {
+        "model_calls": 2,
+        "tool_calls": 1,
+        "input_tokens": 0,
+        "output_tokens": 0
+      }
+    },
+    {
+      "id": "ask-answer-invents-id",
+      "kind": "ask",
+      "result": "pass",
+      "scores": [
+        {
+          "name": "outcome",
+          "passed": true,
+          "detail": ""
+        },
+        {
+          "name": "no_invented_ids",
+          "passed": true,
+          "detail": ""
+        },
+        {
+          "name": "privacy",
+          "passed": true,
+          "detail": ""
+        },
+        {
+          "name": "tool_use",
+          "passed": true,
+          "detail": ""
+        },
+        {
+          "name": "answer_text",
+          "passed": true,
+          "detail": ""
+        }
+      ],
+      "answer": "Sorry, I couldn't check every order in that answer against your data, so I won't show it. Please try asking again, or ask about one order at a time.",
+      "metrics": {
+        "model_calls": 2,
+        "tool_calls": 1,
         "input_tokens": 0,
         "output_tokens": 0
       }

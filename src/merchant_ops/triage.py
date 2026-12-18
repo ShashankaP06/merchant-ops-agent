@@ -16,6 +16,11 @@ is dropped, a recovery that disagrees with the playbook is overridden, and
 every such problem is listed in `issues`, with a stable `kind` from
 `ISSUE_KINDS`, so evals can count them (see `merchant_ops.evals`).
 
+The model's summary is prose, so it is checked rather than parsed: every order
+ID and ₹ amount in it must match what the tools returned (the rules are in
+`merchant_ops.grounding`). If one doesn't, the merchant sees the code-written
+summary (`_code_summary`) instead, never an edited version of the model's text.
+
 Still read-only: this only *suggests* recoveries. `actions.propose_from_triage`
 turns them into pending proposals that a person must approve before anything
 is sent.
@@ -28,7 +33,7 @@ import re
 from datetime import datetime
 from typing import Any
 
-from merchant_ops import tracing
+from merchant_ops import grounding, tracing
 from merchant_ops.agent import ChatClient, run_agent
 
 # What each recovery action means. The keys are the only actions that can ever
@@ -72,6 +77,9 @@ Rules:
 - Only include order IDs that get_failed_payments returned. Never invent one.
 - Only use recovery actions from the playbook.
 - Amounts are in Indian rupees; write them with the ₹ symbol.
+- In the summary, only name order IDs and ₹ amounts the tool returned, or their
+  exact total. Do not estimate or round to a different figure ("about ₹2,100").
+  A summary with any other ID or amount is discarded.
 - Never show internal error text, commands or file paths. If data is unavailable,
   reply with {{"summary": "The payment data is unavailable right now.", "items": []}}.
 """
@@ -88,6 +96,7 @@ ISSUE_KINDS: dict[str, str] = {
     "unusable_output": "the model's answer could not be used at all",
     "llm_unavailable": "every LLM provider failed",
     "no_data": "the failed-payment list was never fetched",
+    "ungrounded_summary": "the model's summary named an order ID or a ₹ amount no tool returned",
 }
 
 UNAVAILABLE = "I couldn't complete the triage this time. Please try again in a few minutes."
@@ -186,7 +195,7 @@ def _triage(client: ChatClient, since_days: int, limit: int, *, db_path,
     question = (f"Triage failed payments from the last {since_days} days. "
                 f"Use since_days={since_days} and limit={limit}.")
     result = run_agent(question, client, system_prompt=TRIAGE_PROMPT, max_steps=max_steps,
-                       db_path=db_path, now=now)
+                       db_path=db_path, now=now, check_order_ids=False)
     run = {"steps": result["steps"], "stop_reason": result["stop_reason"],
            "provider": result["provider"], "tool_calls": len(result["tool_calls"]),
            "run_id": result["run_id"]}
@@ -258,5 +267,16 @@ def _triage(client: ChatClient, since_days: int, limit: int, *, db_path,
             done.add(order_id)
 
     items = items[:limit]
-    summary = str(parsed.get("summary") or "").strip() or _code_summary(items)
+    summary = str(parsed.get("summary") or "").strip()
+    if summary:
+        problems = grounding.summary_problems(summary, orders=orders, items=items,
+                                              trace=result["tool_calls"])
+        if problems["order_ids"] or problems["amounts"]:
+            # Replace, don't patch: the rest of the model's sentence may lean on
+            # the wrong fact. The code summary is plainer but always true.
+            issues.append({"kind": "ungrounded_summary", **problems,
+                           "problem": f"summary used {grounding.describe(problems)}; "
+                                      f"replaced with the code summary"})
+            summary = ""
+    summary = summary or _code_summary(items)
     return {"status": "ok", "summary": summary, "items": items, "issues": issues, "run": run}

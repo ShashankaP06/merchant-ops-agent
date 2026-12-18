@@ -301,3 +301,46 @@ def test_every_issue_has_a_known_kind(db):
     kinds = [i["kind"] for i in out["issues"]]
     assert set(kinds) <= set(ISSUE_KINDS)
     assert {"invented_id", "unknown_recovery", "bad_item", "omitted"} <= set(kinds)
+
+
+# ---- the summary is grounded in the tools (ticket #22, GitHub #43) ----
+
+CODE_SUMMARY = "3 failed orders worth ₹2,097.00 need a recovery step."
+
+
+@pytest.mark.parametrize("summary", [
+    "3 failed orders worth ₹2,097 need a recovery step.",
+    "Rs. 2097.00 is at risk across 3 orders; ord_1074 is the largest.",
+    "Three payments failed, mostly for reasons the customer can fix.",
+])
+def test_grounded_summary_is_shown_as_written(db, summary):
+    out = run(FakeLLM(fetch(), triage_json(good_items(), summary=summary)), db)
+    assert out["status"] == "ok" and out["issues"] == []
+    assert out["summary"] == summary
+
+
+@pytest.mark.parametrize("summary, ids, amounts", [
+    ("ORD-1999 failed 4 times; ₹2,097 at risk.", ["ORD-1999"], []),
+    ("3 failed orders worth ₹52,000 need a recovery step.", [], ["₹52,000"]),
+    ("About ₹2,100 is at risk.", [], ["₹2,100"]),
+])
+def test_ungrounded_summary_is_replaced_by_the_code_summary(db, summary, ids, amounts):
+    out = run(FakeLLM(fetch(), triage_json(good_items(), summary=summary)), db)
+
+    assert out["status"] == "ok"  # the items were fine; only the summary was replaced
+    assert out["summary"] == CODE_SUMMARY
+    [issue] = out["issues"]
+    assert issue["kind"] == "ungrounded_summary"
+    assert (issue["order_ids"], issue["amounts"]) == (ids, amounts)
+    assert "replaced with the code summary" in issue["problem"]
+    assert [i["order_id"] for i in out["items"]] == list(TOP3)
+
+
+def test_summary_total_uses_the_shown_items_after_fixes(db):
+    # The model skipped ORD-1074 and summed only the two orders it listed (₹798).
+    # The merchant is shown all three (ORD-1074 is added back), so ₹798 matches
+    # nothing they see: the code summary, with the full total, replaces it.
+    items = good_items()[:2]
+    out = run(FakeLLM(fetch(), triage_json(items, summary="₹798 at risk.")), db)
+    assert out["summary"] == CODE_SUMMARY
+    assert sorted(i["kind"] for i in out["issues"]) == ["omitted", "ungrounded_summary"]
