@@ -16,3 +16,26 @@ jobs:
       - run: pip install -e ".[dev]"
       - run: python -m merchant_ops.seed_db
       - run: pytest -v
+
+  # The eval gate (docs/evals.md#the-ci-gate). Its own job, so a regression shows
+  # up as "evals" failing with "Evals regressed: ...", not as a failed unit test.
+  # Offline on purpose: no API keys (fork PRs never get secrets anyway).
+  evals:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[dev]"
+      - name: Golden-set evals against evals/thresholds.json
+        # Scripted until real cassettes are committed; then add --replay here
+        # and commit evals/baselines/replay.json (see docs/evals.md).
+        run: python -m merchant_ops.evals --check --summary "$GITHUB_STEP_SUMMARY"
+      - name: Upload the eval report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: eval-report
+          path: data/evals/report.json
+          if-no-files-found: warn

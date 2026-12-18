@@ -118,3 +118,89 @@ git add evals/cassettes && git commit -m "Record golden-set cassettes"
 3. Run it alone: `python -m merchant_ops.evals --case <id>`, then record it:
    `--record --case <id>`.
 4. `pytest` runs every golden case too (`tests/test_evals.py`).
+5. Refresh the baseline so the new case is part of the bar (see below).
+
+## The CI gate
+
+`python -m merchant_ops.evals --check` decides whether a run is good enough to
+merge. The `evals` job in `.github/workflows/ci.yml` runs it on every PR with
+no API key, so it works on fork PRs too (they never get secrets).
+
+```
+Eval gate (scripted mode):
+  ok    outcome             100% (needs 100%)
+  FAIL  privacy              94% (needs 100%, hard rule)
+  ...
+Compared with the baseline (evals/baselines/scripted.json), latency aside:
+  Worse: ask-duplicate-customer (pass -> fail) now fails privacy; checks 5/5 -> 4/5
+
+Evals regressed. The gate failed because:
+  - hard rule privacy broken in ask-duplicate-customer (must pass every case)
+```
+
+### Thresholds: hard rules vs rates
+
+[`evals/thresholds.json`](../evals/thresholds.json) holds two kinds of limit:
+
+- `hard_rules`: scorers that must pass on **every** case (`no_invented_ids`,
+  `privacy`). Some mistakes are never acceptable at any rate: in the example
+  above privacy is at 94%, which a 90% rate would have let through.
+- `min_rates`: the lowest pass rate (passed / cases that scorer checked) for
+  quality scorers. A real model wobbles a little, and a gate that fails at
+  random gets ignored, then deleted, so these leave some slack.
+- `modes.<mode>.min_rates` overrides the rates for one mode. The scripted model
+  is deterministic, so in `scripted` mode every rate is 100%: any drop there is
+  a bug in our code, not model wobble.
+- `max_errors` (0): a case that crashed, or whose cassette is stale, proves
+  nothing, so it breaks the gate instead of quietly not counting.
+
+A scorer that no case checked also breaks the gate: an empty rule isn't a pass.
+
+Exit codes with `--check`: `0` the gate holds, `1` a limit is broken (the
+reasons are printed in plain words), `2` the golden set or thresholds file is
+broken. Without `--check` the old codes apply (any failed check is `1`).
+
+### The baseline
+
+`evals/baselines/<mode>.json` is the report of the last good run, minus
+latency (`runner.stable`), the one field that changes between identical runs.
+`--check` lists the cases that got **worse** or **better** against it, plus
+cases whose model calls, tool calls or tokens changed. The diff explains a
+failure; the thresholds decide it, so a missing or outdated baseline never
+fails CI by itself.
+
+To raise the bar on purpose (a fixed case, a new case, fewer model calls):
+
+```bash
+python -m merchant_ops.evals --update-baseline      # refuses if the gate fails
+git add evals/baselines && git commit -m "Raise the eval baseline"
+```
+
+The baseline change then shows up in the PR diff, where a reviewer can see it.
+
+### Scorecard on the PR
+
+`--summary "$GITHUB_STEP_SUMMARY"` appends a Markdown scorecard (verdict,
+reasons, per-scorer table, baseline diff, every case) to the job summary, and
+the job uploads `data/evals/report.json` as the `eval-report` artifact.
+
+### Scripted now, replay once cassettes exist
+
+CI gates in scripted mode until real cassettes are committed. Then switching to
+the real model's recorded answers is one flag in `ci.yml` plus its baseline:
+
+```bash
+python -m merchant_ops.evals --record --provider groq --pause 3
+python -m merchant_ops.evals --replay --update-baseline
+# ci.yml: python -m merchant_ops.evals --replay --check --summary "$GITHUB_STEP_SUMMARY"
+```
+
+In replay mode a stale cassette (a prompt or tool schema changed since
+recording) fails the gate with the case to re-record.
+
+### Live evals (manual)
+
+`.github/workflows/live-evals.yml` runs `--live --check` against real providers
+using the `GROQ_API_KEY` / `GEMINI_API_KEY` repository secrets. Start it from
+Actions → Live evals → Run workflow. It reports in the job summary and as an
+artifact, and never blocks a merge.

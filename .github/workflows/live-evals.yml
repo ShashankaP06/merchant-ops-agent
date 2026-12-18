@@ -1,0 +1,48 @@
+name: Live evals
+
+# Manual only: Actions -> Live evals -> Run workflow. Calls real providers with
+# the repository secrets GROQ_API_KEY / GEMINI_API_KEY. It reports what the
+# model says today; it never blocks a merge (it isn't triggered by PRs).
+on:
+  workflow_dispatch:
+    inputs:
+      provider:
+        description: "Provider to call"
+        type: choice
+        options: [groq, gemini]
+        default: groq
+      pause:
+        description: "Seconds between cases (free-tier rate limits)"
+        default: "3"
+
+permissions:
+  contents: read
+
+jobs:
+  live-evals:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[dev]"
+      - name: Live golden-set evals
+        # Reports only: the gate's verdict goes to the summary, the job stays green.
+        continue-on-error: true
+        env:
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          PROVIDER: ${{ inputs.provider }}
+          PAUSE: ${{ inputs.pause }}
+        run: >
+          python -m merchant_ops.evals --live --check
+          --provider "$PROVIDER" --pause "$PAUSE"
+          --summary "$GITHUB_STEP_SUMMARY"
+      - name: Upload the live eval report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-eval-report-${{ inputs.provider }}
+          path: data/evals/report.json
+          if-no-files-found: warn

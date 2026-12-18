@@ -1,0 +1,26 @@
+{
+  "about": "What the CI eval gate (python -m merchant_ops.evals --check) allows. hard_rules: scorers that must pass on every case they check, in every mode. max_errors: cases allowed to crash or hit a stale cassette. min_rates: the lowest pass rate per scorer (passed / cases it checked). modes.<mode> overrides min_rates for one mode. See docs/evals.md.",
+  "hard_rules": ["no_invented_ids", "privacy"],
+  "max_errors": 0,
+  "min_rates": {
+    "outcome": 0.9,
+    "order_coverage": 0.9,
+    "recovery_accuracy": 0.9,
+    "tool_use": 0.8,
+    "issues": 0.7,
+    "answer_text": 0.7
+  },
+  "modes": {
+    "scripted": {
+      "about": "The scripted model is deterministic, so any drop is a bug in our code, not model wobble.",
+      "min_rates": {
+        "outcome": 1.0,
+        "order_coverage": 1.0,
+        "recovery_accuracy": 1.0,
+        "tool_use": 1.0,
+        "issues": 1.0,
+        "answer_text": 1.0
+      }
+    }
+  }
+}
